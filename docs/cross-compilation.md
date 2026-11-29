@@ -95,18 +95,29 @@ per-subgraph runners and `--for` / compound `--target` selection).
   test executables are built but skipped with a warning (never silently
   "passed"), and `run` on a cross exe is a Config error.
 
-## Phase 4 — packages follow the target
+## Phase 4 — packages follow the target (shipped)
 
-- `fetch` / `add_subdirectory`: source packages, already compiled per triple.
-- `vcpkg`: today it maps `host_triple()` to a triplet — must use the **resolved
-  project triple** (`arm64-linux`, `x64-mingw-static`, `arm64-osx`, ...) and
-  `VCPKG_DEFAULT_HOST_TRIPLET` for host tools.
-- `conan`: generate a host profile (`-pr:h`) from the triple (os, arch,
-  compiler, libcxx) and keep the build profile (`-pr:b`) native.
-- `Config::sysroot(path)`: emitted as `--sysroot=` on compile + link for clang,
-  and used by `fs::find_library` instead of host paths.
+- `fetch` / `add_subdirectory` / `cmake` / `meson` / `make`: source packages and
+  foreign builds follow the resolved target triple (CMake `CMAKE_SYSTEM_NAME`/
+  `CMAKE_SYSTEM_PROCESSOR`/`CMAKE_SYSROOT`, Meson generated `cross.ini`, Make
+  `CC`/`CXX`/`AR`).
+- `vcpkg`: resolves the project's target triple (`x64-linux`, `arm64-linux`,
+  `x64-mingw-static`, `arm64-osx`, ...) instead of `host_triple()`, with
+  per-triplet configure-skip specs.
+- `Config::sysroot(path)`: emitted as `--sysroot=` on compile + link lines for
+  Clang and GCC (Config error on Zig and MSVC).
+- **Sanitizers on cross targets**: zig ships no ASan/UBSan runtimes; use
+  `Config().toolchain(Toolchain::LLVM).target("<triple>").sysroot("<path>")`
+  pointing at a sysroot that ships the target's compiler-rt sanitizer libraries.
 
 ## Phase 5 — portable releases (truss itself)
+
+Both amalgam blockers are now resolved:
+- **Patch #7 (`vendor/samurai/util.c`)**: `xreallocarray()` accepts NULL for
+  zero-size allocations (`if (!p && n && m) fatal(...)`), unblocking
+  `zig c++ -target x86_64-linux-musl` amalgam builds.
+- **glibc < 2.29 guard (`src/core/proc.cpp`)**: `posix_spawn_file_actions_addchdir_np`
+  is guarded by `#if !defined(__GLIBC__) || __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29)`.
 
 `static_stdlib(Gcc)` removes the C++ runtime dependency, but the binary still
 requires the build machine's glibc version (symbol versions such as

@@ -54,8 +54,15 @@ page explains the architecture around them.
 | `src/core/options_tui.cpp` | zero-dependency POSIX `termios` + ANSI TUI and decoupled `OptionsTuiState` state machine for `./truss configure` |
 | `src/core/install.cpp` | Unix `./truss install` (`--prefix`, `DESTDIR`, `--strip`, atomic temp+chmod+rename, `install_manifest.txt`) and `./truss uninstall` |
 | `src/core/target.cpp` | host triple detection, `Config` → `TargetTriple` resolution (`apply_config`), triple parsing, compiler-family/`c_driver` detection, launcher resolution |
-| `src/core/build.cpp` | the emitter: rules, edges, unity batching, PCH edges, scan-deps wiring, `Project::build()` orchestration, `compile_commands` generation, `reload` task |
+| `src/core/cli.cpp` | `Project` CLI argument parsing, `kHelp`, build-script self-rebuild (`build/truss.d`), `compile_commands.json` export |
+| `src/core/emit.cpp` | ninja manifest emitter: rules, shared parallel module-scan pool, BMI/PCH/unity edges, `import std;` discovery, pure-C linking |
+| `src/core/tasks.cpp` | built-in task execution (`install`, `reload`, `test`, `run`, `why`, user `task:*`) over `TaskRunCtx` |
+| `src/core/build.cpp` | target validation (incl. cycle detection), source resolution, and `Project::build()` orchestration |
 | `src/core/log.cpp` | colored stderr logging, the public `truss::log` channel |
+
+## Trust model
+
+Build scripts (`truss.cpp`) are native C++ programs authored by the project maintainer and are **trusted by design**: `defines()`, `flags()`, `c_flags()`, `linker_flags()`, `compiler()`, `linker()`, `ar()`, `runner()`, and `CustomCommand::command()` pass raw command text into the generated manifest after screening control characters (preventing manifest line-injection). Everything else — source/target/output/build-dir paths, `fetch()` URLs/refs/tarballs, `pkg-config` tokens from `system_lib()`, `conan()`/`vcpkg()` metadata, `options.cache`, and `install_manifest.txt` — is treated as **untrusted or defense-in-depth** and strictly validated (`path_is_safe`, `sh_dq`, argv-only `posix_spawnp`, sha256 verification, symlink-escape rejection, `O_EXCL|O_NOFOLLOW` temp publication, and prefix-containment checks on `uninstall`).
 
 ## Invariants
 
