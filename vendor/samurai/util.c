@@ -72,7 +72,10 @@ void *
 xreallocarray(void *p, size_t n, size_t m)
 {
 	p = reallocarray_(p, n, m);
-	if (!p)
+	/* truss patch: zig-bundled musl returns NULL for zero-size realloc(NULL, 0)
+	 * (e.g. depsinit on a fresh .ninja_deps); only treat non-zero allocation
+	 * failure as fatal */
+	if (!p && n && m)
 		fatal("reallocarray:");
 
 	return p;

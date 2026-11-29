@@ -120,12 +120,19 @@ Result<ProcOutcome> run_impl(std::span<const std::string> argv, int capture_mode
         return std::unexpected(Error {Error::Kind::Io, "cannot set spawn process group"});
 
     if (!cwd.empty()) {
+#if !defined(__GLIBC__) || (__GLIBC__ > 2) || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29)
         const int chdir_rc = posix_spawn_file_actions_addchdir_np(&actions, cwd.c_str());
         if (chdir_rc != 0) /* these actions return an error number, not -1 */
             return std::unexpected(Error {
                 Error::Kind::Io,
                 "cannot spawn in cwd '" + path_str(cwd) + "': " + std::strerror(chdir_rc),
             });
+#else
+        return std::unexpected(Error {
+            Error::Kind::Io,
+            "spawning in cwd '" + path_str(cwd) + "' requires glibc >= 2.29 or musl",
+        });
+#endif
     }
 
     /* O_CLOEXEC: fetch_all and scan-deps spawn from several threads at once;
