@@ -1,18 +1,26 @@
-// truss init — project scaffolding, compiled into every truss binary.
+// truss init & CLI project bootstrapper, compiled into every truss binary.
 //
 // The template files are embedded at compile time with #embed (C++26 /
 // P1967) from cli/templates/init/, so the binary is self-contained and the
 // templates stay plain files in the repo
-// (cli/templates/init/*.in, @NAME@ / @IDENT@ / @TRUSS_LIB@ substituted at
-// generation time). Include after `import truss;`.
+// (cli/templates/init/*.in, @NAME@ / @IDENT@ substituted at generation time).
+// Include after `import truss;`.
 #pragma once
 
+#include <unistd.h>
+
 #include <array>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <expected>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace truss::cli {
 namespace init_detail {
@@ -40,9 +48,6 @@ inline constexpr char kTestCpp[] = {
 inline constexpr char kGitignore[] = {
 #embed "templates/init/gitignore.in"
 };
-inline constexpr char kBootstrap[] = {
-#embed "templates/init/bootstrap.sh.in"
-};
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
@@ -50,20 +55,18 @@ inline constexpr char kBootstrap[] = {
 struct Template {
     std::string_view path; /* relative to the project dir; @NAME@ expanded */
     std::string_view body;
-    bool executable;
 };
 
 template <std::size_t N>
 consteval std::string_view text(const char (&bytes)[N]) { return {bytes, N}; }
 
 inline constexpr std::array kTemplates {
-    Template {"truss.cpp", text(kTrussCpp), false},
-    Template {"include/@NAME@/core.hpp", text(kCoreHpp), false},
-    Template {"src/core/core.cpp", text(kCoreCpp), false},
-    Template {"src/app/main.cpp", text(kMainCpp), false},
-    Template {"tests/test_core.cpp", text(kTestCpp), false},
-    Template {".gitignore", text(kGitignore), false},
-    Template {"bootstrap.sh", text(kBootstrap), true},
+    Template {"truss.cpp", text(kTrussCpp)},
+    Template {"include/@NAME@/core.hpp", text(kCoreHpp)},
+    Template {"src/core/core.cpp", text(kCoreCpp)},
+    Template {"src/app/main.cpp", text(kMainCpp)},
+    Template {"tests/test_core.cpp", text(kTestCpp)},
+    Template {".gitignore", text(kGitignore)},
 };
 static_assert(kTemplates[0].body.starts_with("// @NAME@"), "init templates not embedded");
 
@@ -135,66 +138,466 @@ inline std::string identifier(std::string_view name) {
     return id;
 }
 
-/* Escape a path for interpolation inside double quotes in sh (`bootstrap.sh`). */
-inline std::string sh_dq_escape(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (const char c : s) {
-        if (c == '"' || c == '\\' || c == '$' || c == '`')
-            out.push_back('\\');
-        out.push_back(c);
+struct HostToolchain {
+    std::string cxx;
+    std::string stdlib_flag; /* empty => compiler native default */
+};
+
+inline Result<HostToolchain> resolve_host_toolchain() {
+    HostToolchain tc;
+    if (auto env_cxx = os::env("CXX"); env_cxx && !env_cxx->empty()) {
+        tc.cxx = std::move(*env_cxx);
+    } else if (auto found = os::find_program({"c++", "clang++", "g++"})) {
+        tc.cxx = fs::generic_str(*found);
+    } else {
+        return std::unexpected(Error {
+            Error::Kind::Toolchain,
+            "no C++ compiler found (tried $CXX, c++, clang++, g++); set CXX to your compiler",
+        });
+    }
+    if (auto env_stdlib = os::env("TRUSS_STDLIB");
+        env_stdlib && !env_stdlib->empty() && *env_stdlib != "default") {
+        tc.stdlib_flag = "-stdlib=" + *env_stdlib;
+    }
+    return tc;
+}
+
+inline std::string fnv1a64_hex(std::span<const std::string_view> parts) {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const std::string_view s : parts) {
+        for (const char c : s) {
+            h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(c));
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xffULL;
+        h *= 1099511628211ULL;
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 15; i >= 0; --i) {
+        out[static_cast<std::size_t>(i)] = kHex[h & 0xfU];
+        h >>= 4U;
     }
     return out;
+}
+
+inline std::vector<std::string> parse_depfile_deps(std::string_view text) {
+    std::vector<std::string> deps;
+    std::string joined;
+    joined.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '\n') {
+            ++i;
+            continue;
+        }
+        if (text[i] == '\\' && i + 2 < text.size() && text[i + 1] == '\r' && text[i + 2] == '\n') {
+            i += 2;
+            continue;
+        }
+        joined.push_back(text[i]);
+    }
+    std::size_t pos = 0;
+    while (pos < joined.size()) {
+        const auto nl = joined.find('\n', pos);
+        const std::string_view line =
+            nl == std::string::npos ? std::string_view(joined).substr(pos)
+                                    : std::string_view(joined).substr(pos, nl - pos);
+        pos = nl == std::string::npos ? joined.size() : nl + 1;
+        const auto colon = line.find(':');
+        if (colon == std::string_view::npos)
+            continue;
+        std::string_view rhs = line.substr(colon + 1);
+        std::string cur;
+        for (std::size_t i = 0; i < rhs.size(); ++i) {
+            if (rhs[i] == '\\' && i + 1 < rhs.size() && rhs[i + 1] == ' ') {
+                cur.push_back(' ');
+                ++i;
+            } else if (rhs[i] == ' ' || rhs[i] == '\t' || rhs[i] == '\r') {
+                if (!cur.empty()) {
+                    deps.push_back(std::move(cur));
+                    cur.clear();
+                }
+            } else {
+                cur.push_back(rhs[i]);
+            }
+        }
+        if (!cur.empty())
+            deps.push_back(std::move(cur));
+    }
+    return deps;
+}
+
+inline bool script_uses_module(const std::filesystem::path& script) {
+    auto content = fs::read_text(script);
+    if (!content)
+        return false;
+    std::string_view sv(*content);
+    while (!sv.empty()) {
+        const auto nl = sv.find('\n');
+        std::string_view line = nl == std::string_view::npos ? sv : sv.substr(0, nl);
+        sv = nl == std::string_view::npos ? std::string_view {} : sv.substr(nl + 1);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+            line.remove_prefix(1);
+        if (line.starts_with("import truss;"))
+            return true;
+    }
+    return false;
+}
+
+inline std::filesystem::path cache_root(const std::filesystem::path& project_dir) {
+    if (auto xdg = os::env("XDG_CACHE_HOME"); xdg && !xdg->empty())
+        return std::filesystem::path(*xdg) / "truss" / "lib";
+    if (auto home = os::env("HOME"); home && !home->empty())
+        return std::filesystem::path(*home) / ".cache" / "truss" / "lib";
+    return project_dir / "build" / ".truss-cache";
+}
+
+/* Compile truss_all.hpp (-O3) once per (compiler version, stdlib, header hash)
+ * into ~/.cache/truss/lib/<hash>/libtruss.a and reuse across all projects. */
+inline Result<std::filesystem::path> ensure_cached_lib(const std::filesystem::path& amalgam,
+                                                       const HostToolchain& tc,
+                                                       const std::filesystem::path& project_dir) {
+    auto ver = os::capture({tc.cxx, "--version"});
+    std::string ver_line = tc.cxx;
+    if (ver && ver->exit_code == 0) {
+        const auto nl = ver->output.find('\n');
+        ver_line = nl == std::string::npos ? ver->output : ver->output.substr(0, nl);
+    }
+    auto amalgam_text = fs::read_text(amalgam);
+    if (!amalgam_text)
+        return std::unexpected(amalgam_text.error());
+
+    const std::array<std::string_view, 3> hash_parts {ver_line, tc.stdlib_flag, *amalgam_text};
+    const std::string key = fnv1a64_hex(hash_parts);
+    const std::filesystem::path dir = cache_root(project_dir) / key;
+    const std::filesystem::path lib_path = dir / "libtruss.a";
+
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(lib_path, ec))
+        return lib_path;
+
+    std::filesystem::create_directories(dir, ec);
+    if (ec)
+        return std::unexpected(Error {Error::Kind::Io, "cannot create truss cache directory", dir});
+
+    const os::temp_scope scratch;
+    if (!scratch.valid())
+        return std::unexpected(Error {Error::Kind::Io, "cannot create temp directory for cached libtruss.a"});
+
+    const std::filesystem::path obj_path = scratch.path() / "truss_all.o";
+    const std::filesystem::path tmp_lib = scratch.path() / "libtruss.a";
+
+    log::info("building cached libtruss.a for " + tc.cxx + " (-O3, one-time)...");
+    std::vector<std::string> compile_argv {tc.cxx, "-std=c++26"};
+    if (!tc.stdlib_flag.empty())
+        compile_argv.push_back(tc.stdlib_flag);
+    compile_argv.push_back("-O3");
+    compile_argv.push_back("-DNDEBUG");
+    compile_argv.push_back("-x");
+    compile_argv.push_back("c++");
+    compile_argv.push_back("-c");
+    compile_argv.push_back(fs::generic_str(amalgam));
+    compile_argv.push_back("-o");
+    compile_argv.push_back(fs::generic_str(obj_path));
+
+    auto cres = os::run(compile_argv);
+    if (!cres)
+        return std::unexpected(cres.error());
+    if (cres->exit_code != 0)
+        return std::unexpected(Error {
+            Error::Kind::Command,
+            "failed to compile cached libtruss.a with '" + tc.cxx + "' (exit " +
+                std::to_string(cres->exit_code) + ")",
+            amalgam,
+        });
+
+    auto ares = os::run({"ar", "rcs", fs::generic_str(tmp_lib), fs::generic_str(obj_path)});
+    if (!ares)
+        return std::unexpected(ares.error());
+    if (ares->exit_code != 0)
+        return std::unexpected(Error {Error::Kind::Command, "ar failed creating cached libtruss.a", lib_path});
+
+    /* Publish atomically via sibling temp file (handles cross-filesystem /tmp -> ~/.cache). */
+    const std::filesystem::path staging = dir / ("libtruss.a.tmp." + std::to_string(::getpid()));
+    std::filesystem::copy_file(tmp_lib, staging, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+        std::filesystem::remove(staging, ec);
+        return std::unexpected(Error {Error::Kind::Io, "failed to stage cached libtruss.a", lib_path});
+    }
+    std::filesystem::rename(staging, lib_path, ec);
+    if (ec) {
+        std::filesystem::remove(staging, ec);
+        return std::unexpected(Error {Error::Kind::Io, "failed to publish cached libtruss.a", lib_path});
+    }
+    return lib_path;
+}
+
+/* Compile project_dir/truss.cpp -> project_dir/build/truss if missing or stale. */
+inline Result<std::filesystem::path> ensure_project_binary(const std::filesystem::path& project_dir) {
+    std::error_code ec;
+    const std::filesystem::path abs_dir = std::filesystem::weakly_canonical(project_dir, ec);
+    const std::filesystem::path dir = ec ? project_dir : abs_dir;
+    const std::filesystem::path script = dir / "truss.cpp";
+    if (!std::filesystem::is_regular_file(script, ec))
+        return std::unexpected(Error {Error::Kind::Config, "no truss.cpp found in " + fs::generic_str(dir), script});
+
+    const std::filesystem::path bld_dir = dir / "build";
+    std::filesystem::create_directories(bld_dir, ec);
+    if (ec)
+        return std::unexpected(Error {Error::Kind::Io, "cannot create build/ directory", bld_dir});
+
+    const std::filesystem::path out_bin = bld_dir / "truss";
+    const std::filesystem::path depfile = bld_dir / "truss.d";
+    const std::filesystem::path stamp_file = bld_dir / ".truss-cxx";
+
+    auto tc = resolve_host_toolchain();
+    if (!tc)
+        return std::unexpected(tc.error());
+
+    const bool use_mod = script_uses_module(script);
+    std::vector<std::string> compile_argv;
+    std::vector<std::filesystem::path> extra_deps;
+    std::string stamp_value;
+
+    if (use_mod) {
+        const auto mods = os::find_truss_modules();
+        if (mods.empty())
+            return std::unexpected(Error {
+                Error::Kind::Toolchain,
+                "truss.cpp uses `import truss;` but no installed truss BMIs were found;\n"
+                "  correct:   switch truss.cpp to `#include \"truss_all.hpp\"` for compiler-agnostic builds,\n"
+                "             or install truss modules (`./setup.sh install`)",
+                script,
+            });
+        const std::filesystem::path mod_dir = mods.front();
+        const std::string cxx = os::env("CXX").value_or("clang++");
+        const std::string stdlib = os::env("TRUSS_STDLIB").value_or("libc++");
+        compile_argv = {cxx, "-std=c++26"};
+        if (!stdlib.empty() && stdlib != "default")
+            compile_argv.push_back("-stdlib=" + stdlib);
+        compile_argv.push_back("-MMD");
+        compile_argv.push_back("-MF");
+        compile_argv.push_back(fs::generic_str(depfile));
+        compile_argv.push_back("-fmodule-file=truss=" + fs::generic_str(mod_dir / "truss.pcm"));
+        compile_argv.push_back("-fmodule-file=truss:api=" + fs::generic_str(mod_dir / "truss_api.pcm"));
+        compile_argv.push_back(fs::generic_str(script));
+        compile_argv.push_back(fs::generic_str(mod_dir / "libtruss.a"));
+        compile_argv.push_back("-o");
+        compile_argv.push_back(fs::generic_str(out_bin));
+        extra_deps = {mod_dir / "truss.pcm", mod_dir / "truss_api.pcm", mod_dir / "libtruss.a"};
+        stamp_value = "mod\n" + cxx + "\n" + stdlib + "\n" + fs::generic_str(mod_dir) + "\n";
+    } else {
+        auto amalgam = os::find_truss_amalgam(dir);
+        if (!amalgam)
+            return std::unexpected(Error {
+                Error::Kind::Toolchain,
+                "cannot locate truss_all.hpp (checked project root, vendor/, and installed share/truss/);\n"
+                "  correct:   install truss (`./setup.sh install`) or copy truss_all.hpp into the project",
+                script,
+            });
+        auto lib = ensure_cached_lib(*amalgam, *tc, dir);
+        if (!lib)
+            return std::unexpected(lib.error());
+
+        compile_argv = {tc->cxx, "-std=c++26"};
+        if (!tc->stdlib_flag.empty())
+            compile_argv.push_back(tc->stdlib_flag);
+        compile_argv.push_back("-DTRUSS_USE_PREBUILT_LIB");
+        compile_argv.push_back("-I" + fs::generic_str(amalgam->parent_path()));
+        compile_argv.push_back("-MMD");
+        compile_argv.push_back("-MF");
+        compile_argv.push_back(fs::generic_str(depfile));
+        compile_argv.push_back(fs::generic_str(script));
+        compile_argv.push_back(fs::generic_str(*lib));
+        compile_argv.push_back("-o");
+        compile_argv.push_back(fs::generic_str(out_bin));
+        extra_deps = {*amalgam, *lib};
+        stamp_value = "hdr\n" + tc->cxx + "\n" + tc->stdlib_flag + "\n" + fs::generic_str(*lib) + "\n" +
+                      fs::generic_str(amalgam->parent_path()) + "\n";
+    }
+
+    bool need_build = !std::filesystem::is_regular_file(out_bin, ec);
+    if (!need_build) {
+        auto prev_stamp = fs::read_text(stamp_file);
+        if (!prev_stamp || *prev_stamp != stamp_value)
+            need_build = true;
+    }
+    if (!need_build) {
+        const auto bin_time = std::filesystem::last_write_time(out_bin, ec);
+        const auto script_time = std::filesystem::last_write_time(script, ec);
+        if (ec || script_time > bin_time)
+            need_build = true;
+        if (!need_build) {
+            for (const auto& dep : extra_deps) {
+                const auto dep_time = std::filesystem::last_write_time(dep, ec);
+                if (ec || dep_time > bin_time) {
+                    need_build = true;
+                    break;
+                }
+            }
+        }
+        if (!need_build) {
+            if (auto df = fs::read_text(depfile)) {
+                for (const auto& dep : parse_depfile_deps(*df)) {
+                    std::filesystem::path dp(dep);
+                    if (dp.is_relative())
+                        dp = dir / dp;
+                    const auto dep_time = std::filesystem::last_write_time(dp, ec);
+                    if (!ec && dep_time > bin_time) {
+                        need_build = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!need_build)
+        return out_bin;
+
+    auto res = os::run(compile_argv, {.cwd = dir});
+    if (!res)
+        return std::unexpected(res.error());
+    if (res->exit_code != 0)
+        return std::unexpected(Error {
+            Error::Kind::Command,
+            "failed to compile truss.cpp (exit " + std::to_string(res->exit_code) + ")",
+            script,
+        });
+
+    /* Append extra deps (libtruss.a / BMIs) to build/truss.d so self-rebuild sees them. */
+    if (auto df = fs::read_text(depfile)) {
+        std::string updated = *df;
+        if (!updated.empty() && updated.back() != '\n')
+            updated.push_back('\n');
+        updated += "build/truss:";
+        for (const auto& d : extra_deps) {
+            updated.push_back(' ');
+            updated += fs::generic_str(d);
+        }
+        updated.push_back('\n');
+        static_cast<void>(fs::write_text(depfile, updated));
+    }
+    static_cast<void>(fs::write_text(stamp_file, stamp_value));
+    log::info("rebuilt build/truss from truss.cpp");
+    return out_bin;
 }
 
 } // namespace init_detail
 
 /**
- * `truss init <name>`: scaffold ./<name>/ (build script, library + app +
- * test, .gitignore, bootstrap.sh wired to the installed truss modules).
- * Refuses to touch an existing non-empty directory.
+ * Compile (if missing/stale) and run `truss.cpp` in `project_dir`.
+ * When `bootstrap_only` is true, compiles `build/truss` and returns without
+ * exec'ing (used by self-rebuild).
+ */
+inline int run_project(const std::filesystem::path& project_dir,
+                       std::span<char* const> args,
+                       bool bootstrap_only = false) {
+    auto bin = init_detail::ensure_project_binary(project_dir);
+    if (!bin) {
+        log::error(bin.error());
+        return 1;
+    }
+    if (bootstrap_only)
+        return 0;
+
+    std::string bin_str = fs::generic_str(*bin);
+    std::vector<char*> exec_argv;
+    exec_argv.reserve(args.size() + 2);
+    exec_argv.push_back(bin_str.data());
+    for (char* a : args)
+        exec_argv.push_back(a);
+    exec_argv.push_back(nullptr);
+    ::execv(bin_str.c_str(), exec_argv.data());
+    log::error("failed to execute " + bin_str + ": " + std::string(std::strerror(errno)));
+    return 1;
+}
+
+/**
+ * `truss init [--vendor] <name|.>`: scaffold `./<name>/` (or the current
+ * working directory when `<name>` is `.`, using its basename as the project
+ * name) with build script, library + app + test, `.gitignore`, and an initial
+ * `compile_commands.json` covering all targets. With `--vendor`, copies
+ * `truss_all.hpp` into the project for zero-install standalone builds.
  * \return process exit code.
  */
 inline int init(std::span<char* const> args) {
     using namespace init_detail;
-    if (args.size() != 1) {
-        log::error("usage: truss init <project-name>");
+    bool vendor = false;
+    std::optional<std::string_view> target_arg;
+    for (const char* raw : args) {
+        const std::string_view a(raw);
+        if (a == "--vendor") {
+            vendor = true;
+        } else if (a == "-h" || a == "--help") {
+            log::info("usage: truss init [--vendor] <project-name|.>\n"
+                      "  --vendor   copy truss_all.hpp into the project for standalone builds");
+            return 0;
+        } else if (!target_arg) {
+            target_arg = a;
+        } else {
+            log::error("usage: truss init [--vendor] <project-name|.>");
+            return 2;
+        }
+    }
+    if (!target_arg) {
+        log::error("usage: truss init [--vendor] <project-name|.>");
         return 2;
     }
-    const std::string_view name = args[0];
-    if (!valid_name(name)) {
-        log::error("init: invalid project name '" + std::string(name) + "'\n"
+
+    const bool in_place = *target_arg == ".";
+    std::error_code ec;
+    std::string proj_name;
+    if (in_place) {
+        const auto cwd = std::filesystem::current_path(ec);
+        if (ec || cwd.filename().empty()) {
+            log::error("init: cannot determine current directory name for 'truss init .'");
+            return 1;
+        }
+        proj_name = cwd.filename().generic_string();
+    } else {
+        proj_name = std::string(*target_arg);
+    }
+    if (!valid_name(proj_name)) {
+        log::error("init: invalid project name '" + proj_name + "'\n"
                    "  correct:   truss init my-app      (letters, digits, '-', '_')\n"
+                   "  correct:   truss init .           (inside an empty directory with a valid name)\n"
                    "  incorrect: truss init ../my-app   (no paths, no leading '-' or '.')");
         return 2;
     }
 
-    const std::filesystem::path dir {name};
-    std::error_code ec;
+    const std::filesystem::path dir = in_place ? std::filesystem::path(".") : std::filesystem::path(proj_name);
     if (std::filesystem::exists(dir, ec)) {
         if (!std::filesystem::is_directory(dir, ec)) {
-            log::error("init: '" + std::string(name) + "' already exists and is not a directory");
+            log::error("init: '" + proj_name + "' already exists and is not a directory");
             return 1;
         }
-        if (!std::filesystem::is_empty(dir, ec)) {
-            log::error("init: '" + std::string(name) + "' already exists and is not empty");
+        bool has_non_git = false;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (in_place && entry.path().filename() == ".git")
+                continue;
+            has_non_git = true;
+            break;
+        }
+        if (has_non_git) {
+            log::error("init: '" + std::string(in_place ? "." : proj_name) + "' already exists and is not empty");
             return 1;
         }
     }
 
-    /* the installed modules this binary ships with; bootstrap.sh keeps a
-     * TRUSS_LIB override for when the install moves */
-    const auto modules = os::find_truss_modules();
-    std::string truss_lib = modules.empty() ? std::string {} : sh_dq_escape(fs::generic_str(modules.front()));
-    if (truss_lib.empty()) {
-        truss_lib = "$HOME/.local/lib/truss";
-        log::warn("init: no installed truss modules found; bootstrap.sh defaults to " + truss_lib);
+    std::optional<std::filesystem::path> amalgam_src;
+    if (vendor) {
+        amalgam_src = os::find_truss_amalgam({});
+        if (!amalgam_src) {
+            log::error("init --vendor: cannot locate truss_all.hpp to vendor;\n"
+                       "  install truss (`./setup.sh install`) or run `./setup.sh amalgam` first");
+            return 1;
+        }
     }
 
-    const std::array<std::pair<std::string_view, std::string>, 3> vars {{
-        {"@NAME@", std::string(name)},
-        {"@IDENT@", identifier(name)},
-        {"@TRUSS_LIB@", truss_lib},
+    const std::array<std::pair<std::string_view, std::string>, 2> vars {{
+        {"@NAME@", proj_name},
+        {"@IDENT@", identifier(proj_name)},
     }};
     for (const Template& t : kTemplates) {
         const std::filesystem::path path = dir / expand(t.path, vars);
@@ -202,23 +605,42 @@ inline int init(std::span<char* const> args) {
             log::error(r.error());
             return 1;
         }
-        if (t.executable) {
-            std::filesystem::permissions(path,
-                                         std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
-                                             std::filesystem::perms::others_exec,
-                                         std::filesystem::perm_options::add, ec);
-            if (ec) {
-                log::error(Error {Error::Kind::Io,
-                                  "init: cannot make bootstrap.sh executable (run chmod +x on it)",
-                                  path});
-                return 1;
-            }
+    }
+
+    if (vendor && amalgam_src) {
+        std::filesystem::copy_file(*amalgam_src, dir / "truss_all.hpp",
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) {
+            log::error("init --vendor: failed to copy truss_all.hpp into project");
+            return 1;
         }
     }
 
-    log::success("created " + std::string(name) + "/");
-    log::info("next steps:\n  cd " + std::string(name) + "\n  ./bootstrap.sh     # compile truss.cpp -> ./truss\n"
-              "  ./truss test       # build + run the tests");
+    /* Bootstrap build/truss and generate compile_commands.json immediately so
+     * editors/LSP have a valid database for src/, tests/, and truss.cpp on day zero. */
+    if (auto bin = ensure_project_binary(dir)) {
+        auto compdb_res = os::run({fs::generic_str(*bin), "compdb"}, {.cwd = dir});
+        if (!compdb_res || compdb_res->exit_code != 0)
+            log::warn("init: initial compile_commands.json generation failed; run `truss compdb`");
+    } else {
+        log::warn("init: skipped initial bootstrap (" + bin.error().message + ")");
+    }
+
+    const std::string cd_line = in_place ? "" : ("  cd " + proj_name + "\n");
+    if (in_place)
+        log::success("created " + proj_name + " in ./");
+    else
+        log::success("created " + proj_name + "/");
+
+    if (vendor) {
+        log::info("next steps:\n" + cd_line +
+                  "  truss test                                # with truss installed\n"
+                  "  c++ -std=c++26 truss.cpp -o truss && ./truss test  # standalone (no truss needed)");
+    } else {
+        log::info("next steps:\n" + cd_line +
+                  "  truss test         # build + run the tests\n"
+                  "  truss run          # build + run the app");
+    }
     return 0;
 }
 

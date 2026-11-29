@@ -61,16 +61,14 @@ work. Module-import scanning — ~10 ms per TU through the compiler — is
 compiler) under `build/<mode>/scan-cache/`, so an unchanged tree skips the
 scan entirely and a re-run costs a few milliseconds.
 
-**The script rebuilds itself.** On startup, truss compares `truss.cpp` (next
-to the executable) *and every header it includes, plus the truss library and
-BMIs it was built against* (a depfile written at bootstrap) with the
-executable. When any of them is newer, truss runs the rebuild driver in the
-same directory and re-executes with the same arguments — an edited script or
-a changed header never builds a stale graph. The driver is a project's
-`bootstrap.sh`, or `./setup.sh build` in a truss checkout (which reuses the
-library/BMIs when only the script changed, so the re-exec costs one TU).
-Without either it stops with an error asking for a rebuild instead.
-`TRUSS_NO_REBUILD=1` turns the check off.
+**The script rebuilds itself.** On startup, truss compares `truss.cpp` *and
+every header it includes, plus the truss library it was built against* (a
+depfile written at bootstrap) with the executable. When any of them is newer,
+truss automatically rebuilds and re-executes with the same arguments — an
+edited script or a changed header never builds a stale graph. Installed
+projects rebuild via the `truss` CLI on `PATH` (no `bootstrap.sh` needed), and
+the truss checkout itself uses `./setup.sh build`. `TRUSS_NO_REBUILD=1` turns
+the check off.
 
 ## Table of contents
 
@@ -116,46 +114,54 @@ Without either it stops with an error asking for a rebuild instead.
 ## Getting truss
 
 Everything is built **on your machine** — truss ships no prebuilt binaries.
-Pick whichever style fits your project (all three are exercised by `./setup.sh test`):
+Pick whichever of the two supported install paths fits your project (both are
+exercised by `./setup.sh test`):
 
-**1. Vendored source (easiest).** Drop this repo into `vendor/truss/`, then
-build truss's library + BMI with plain `clang++` (no build system needed):
+**1. Installed CLI (recommended).** `./setup.sh install` installs an `-O3`
+`truss` binary, `share/truss/truss_all.hpp`, and `lib/truss/` into `~/.local`
+(or a custom prefix such as `/usr/local`). Scaffold and run directly — no
+`bootstrap.sh` required:
 
 ```sh
-./vendor/truss/setup.sh bootstrap      # -> build/bootstrap/libtruss.a + BMIs
-clang++ -std=c++26 -fmodule-file=truss=build/bootstrap/bmi/truss.pcm \
-        -fmodule-file=truss:api=build/bootstrap/bmi/truss_api.pcm \
-        truss.cpp build/bootstrap/libtruss.a -o truss
+./setup.sh install               # installs into ~/.local (add ~/.local/bin to PATH)
+truss init my-app                # my-app/{truss.cpp, include/, src/, tests/, compile_commands.json}
+cd my-app && truss test          # compiles truss.cpp -> build/truss on demand, then runs tests
 ```
 
-> **Note:** The `setup.sh` script places the `truss` binary in the **directory where you invoked it** (not in the truss source directory). For example, running `./vendor/truss/setup.sh build` from your project root will create `./truss` (not `./vendor/truss/truss`).
+`truss` automatically compiles `truss.cpp` with your host compiler (`CXX`,
+defaulting to `c++`/`clang++`/`g++`, and native stdlib unless `TRUSS_STDLIB` is
+set), caches an `-O3` `libtruss.a` per toolchain under `~/.cache/truss/lib/`,
+and generates a day-zero `compile_commands.json` covering all targets.
 
-**2. Installed tool.** `./setup.sh install /usr/local` stages
-`libtruss.a` + module BMIs + the `truss` CLI; compile your project's
-`truss.cpp` against them (see `examples/installed/`, which contains only a
-`truss.cpp`). The installed CLI scaffolds new projects:
-
-```sh
-truss init my-app        # my-app/{truss.cpp, include/, src/core, src/app, tests/, bootstrap.sh}
-cd my-app && ./bootstrap.sh && ./truss test
-```
-
-`bootstrap.sh` is pre-wired to the modules next to the `truss` binary
-(`TRUSS_LIB=... ./bootstrap.sh` overrides it). `init` is compiled into every
-truss binary: its templates are `#embed`ded from `cli/templates/init/`
-(~3 KB), so nothing extra ships alongside the executable.
-
-**3. Single header (drop-in).** No modules, no link step:
+**2. Single-header amalgamation (`truss_all.hpp`, zero-install drop-in).**
+Completely self-contained, compiler-agnostic (`clang++`, `g++`), no external
+libraries or link flags required:
 
 ```sh
+# Option A: scaffold a vendored project with `truss_all.hpp` copied in
+truss init --vendor my-app
+
+# Option B: generate `build/dist/truss_all.hpp` and copy it into any project
 ./setup.sh amalgam               # generates build/dist/truss_all.hpp
-clang++ -std=c++26 -Ibuild/dist truss.cpp -o truss   # #include "truss_all.hpp"
+
+# Compile & run standalone (no `truss` installation needed):
+$CXX -std=c++26 truss.cpp -o truss && ./truss test
 ```
 
-Requirements: **clang 19+ with libc++** to build truss itself (the bootstrap
-and the module BMIs are clang+libc++; it is the reference compiler), and for
-your *project's targets*: clang, or GCC 15+ (named modules, `import std`),
-or the cross toolchains below. POSIX hosts only (Linux is the tested one).
+For faster incremental rebuilds of `truss.cpp` in standalone mode, precompile
+`truss_all.hpp` once into an object file and link with `-DTRUSS_USE_PREBUILT_LIB`:
+
+```sh
+$CXX -std=c++26 -O3 -x c++ -c truss_all.hpp -o build/truss_all.o
+$CXX -std=c++26 -DTRUSS_USE_PREBUILT_LIB truss.cpp build/truss_all.o -o truss
+```
+
+**Toolchain overrides:** Set `CXX` (e.g., `CXX=g++` or `CXX=clang++`) and
+optionally `TRUSS_STDLIB` (e.g., `TRUSS_STDLIB=libc++` or `TRUSS_STDLIB=default`)
+to control which compiler and standard library build `truss.cpp`. For your
+*project's targets*, configure `Config().toolchain(...)` (Clang, GCC 15+ with
+named modules and `import std`, or cross toolchains). POSIX hosts only (Linux
+is the tested one).
 
 ## Command line
 

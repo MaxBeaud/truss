@@ -303,4 +303,45 @@ std::vector<std::filesystem::path> find_truss_modules() {
     return result;
 }
 
+std::optional<std::filesystem::path> find_truss_amalgam(const std::filesystem::path& project_dir) {
+    const auto try_file = [](const std::filesystem::path& p) -> std::optional<std::filesystem::path> {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(p, ec))
+            return std::nullopt;
+        auto canon = std::filesystem::weakly_canonical(p, ec);
+        return ec ? p : canon;
+    };
+
+    if (!project_dir.empty()) {
+        if (auto p = try_file(project_dir / "truss_all.hpp"))
+            return p;
+        if (auto p = try_file(project_dir / "vendor" / "truss_all.hpp"))
+            return p;
+    }
+
+    if (const char* prefix = std::getenv("TRUSS_INSTALL_PREFIX"); prefix != nullptr && *prefix != '\0')
+        if (auto p = try_file(std::filesystem::path(prefix) / "share" / "truss" / "truss_all.hpp"))
+            return p;
+
+    std::error_code ec;
+    auto self_exe = std::filesystem::canonical("/proc/self/exe", ec);
+    if (!ec && !self_exe.empty()) {
+        if (auto p = try_file(self_exe.parent_path().parent_path() / "share" / "truss" / "truss_all.hpp"))
+            return p;
+        /* truss checkout fallback: build/dist/truss_all.hpp next to ./truss */
+        if (auto p = try_file(self_exe.parent_path() / "build" / "dist" / "truss_all.hpp"))
+            return p;
+    }
+
+    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0')
+        if (auto p = try_file(std::filesystem::path(home) / ".local" / "share" / "truss" / "truss_all.hpp"))
+            return p;
+
+    for (const auto& sys : {"/usr/local/share/truss/truss_all.hpp", "/usr/share/truss/truss_all.hpp"})
+        if (auto p = try_file(sys))
+            return p;
+
+    return std::nullopt;
+}
+
 } // namespace truss::os

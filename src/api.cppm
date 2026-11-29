@@ -529,6 +529,16 @@ std::filesystem::path temp_dir();
  * \return vector of paths where truss BMIs were found, or empty if not found.
  */
 std::vector<std::filesystem::path> find_truss_modules();
+/**
+ * \brief Locate the single-header amalgamated truss_all.hpp.
+ * Searches in order: project_dir/truss_all.hpp, project_dir/vendor/truss_all.hpp,
+ * TRUSS_INSTALL_PREFIX/share/truss/truss_all.hpp, sibling share/truss/ next to
+ * the running truss executable, ~/.local/share/truss/truss_all.hpp,
+ * /usr/local/share/truss/truss_all.hpp, /usr/share/truss/truss_all.hpp.
+ * \param project_dir Project root to check for vendored truss_all.hpp first.
+ * \return Canonical path to truss_all.hpp, or nullopt if not found.
+ */
+std::optional<std::filesystem::path> find_truss_amalgam(const std::filesystem::path& project_dir = ".");
 // --- process (for task() bodies) ---
 /// Outcome of a spawned process.
 struct ProcessResult {

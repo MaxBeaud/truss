@@ -17,6 +17,7 @@ module;
 #include <utility>
 #include <vector>
 
+#include <nlohmann/json.hpp>
 #include <unistd.h>
 
 module truss;
@@ -55,9 +56,13 @@ std::optional<Error> refresh_build_script(std::span<char* const> argv, bool dry_
     const auto exe = self_exe(argv);
     if (exe.empty())
         return std::nullopt;
-    const auto dir = exe.parent_path();
-    const auto script = dir / "truss.cpp";
     std::error_code ec;
+    auto dir = exe.parent_path();
+    auto script = dir / "truss.cpp";
+    if (!std::filesystem::is_regular_file(script, ec) && dir.filename() == "build") {
+        dir = dir.parent_path();
+        script = dir / "truss.cpp";
+    }
     const auto script_time = std::filesystem::last_write_time(script, ec);
     if (ec)
         return std::nullopt; /* not a build-script executable (tests, installed CLI) */
@@ -101,36 +106,43 @@ std::optional<Error> refresh_build_script(std::span<char* const> argv, bool dry_
                   + " after a rebuild (clock skew?); continuing");
         return std::nullopt;
     }
-    /* rebuild driver, in preference order: a project's bootstrap.sh, then the
-     * truss checkout's setup.sh (whose `build` verb is the old bootstrap) */
+    /* rebuild driver, in preference order: a project's bootstrap.sh (legacy),
+     * the truss checkout's setup.sh, or the installed `truss` CLI on PATH. */
     const auto bootstrap = dir / "bootstrap.sh";
     const auto setup = dir / "setup.sh";
     std::vector<std::string> cmd;
     std::error_code driver_ec;
-    if (std::filesystem::is_regular_file(bootstrap, driver_ec))
+    if (std::filesystem::is_regular_file(bootstrap, driver_ec)) {
         cmd = {"sh", bootstrap.string()};
-    else if (std::filesystem::is_regular_file(setup, driver_ec))
+    } else if (std::filesystem::is_regular_file(setup, driver_ec)) {
         /* setup.sh uses bash arrays, mapfile, pipefail, and [[ ]] */
         cmd = {"bash", setup.string(), "build"};
+    } else if (auto installed = os::find_program("truss")) {
+        auto canon_inst = std::filesystem::canonical(*installed, driver_ec);
+        if (driver_ec || canon_inst != exe)
+            cmd = {installed->string(), "--bootstrap-only"};
+    }
     if (cmd.empty())
         return Error {
             Error::Kind::Config,
             "build script is stale: " + changed.filename().string() + " is newer than "
                 + exe.filename().string()
-                + "\nrebuild it first (`./setup.sh build` in a truss checkout, or a bootstrap.sh"
-                  " next to the binary), or set TRUSS_NO_REBUILD=1 to use it anyway",
+                + "\nrebuild it first (`truss` from PATH, `./setup.sh build` in a truss checkout,"
+                  " or recompile truss.cpp), or set TRUSS_NO_REBUILD=1 to use it anyway",
             changed,
         };
 
+    const std::string driver_label =
+        cmd.size() > 2 ? (std::filesystem::path(cmd[1]).filename().string() + " " + cmd[2])
+                       : std::filesystem::path(cmd[0]).filename().string();
     log::info(changed.filename().string() + " changed: rebuilding " + exe.filename().string()
-              + " (" + std::filesystem::path(cmd[1]).filename().string()
-              + (cmd.size() > 2 ? " " + cmd[2] : "") + ")");
+              + " (" + driver_label + ")");
     auto outcome = detail::run_process(cmd, false, dir);
     if (!outcome)
         return outcome.error();
     if (outcome->exit_code != 0)
         return Error {Error::Kind::Command,
-                      "rebuilding the build script failed (" + std::filesystem::path(cmd[1]).filename().string()
+                      "rebuilding the build script failed (" + driver_label
                           + " exited with " + std::to_string(outcome->exit_code) + ")"};
 
     /* execv needs a NULL-terminated array; argv spans need not be */
@@ -160,7 +172,7 @@ constexpr std::string_view kHelp =
     "  compdb           write compile_commands.json\n"
     "  why NAME         show why a target is built (dependency paths from all)\n"
     "  update [NAME...] refresh floating fetch() pins in truss.lock\n"
-    "  reload           rebuild the truss binary (truss checkout only)\n"
+    "  reload           rebuild ./truss from truss.cpp\n"
     "  task NAME        build, then run a task registered with proj.task(...)\n"
     "  task list        list the registered tasks with their descriptions\n"
     "\n"
@@ -373,16 +385,55 @@ Result<void> Project::compile_commands(const std::filesystem::path& path) {
     if (std::error_code dir_ec; std::filesystem::is_directory(path, dir_ec))
         output_path = path / "compile_commands.json";
 
+    const bool explicit_compdb =
+        std::ranges::find(requested_tasks_, std::string_view("compdb")) != requested_tasks_.end();
+
+    std::error_code ec;
+    const bool output_exists = std::filesystem::is_regular_file(output_path, ec);
+
+    /* Release builds should not clobber the editor's Debug compile_commands.json
+     * (which would force clangd to re-index against -O3 -DNDEBUG and release BMIs).
+     * Still generate if compile_commands.json doesn't exist yet or `compdb` was
+     * explicitly requested on the CLI. */
+    if (mode_ != BuildMode::Debug && output_exists && !explicit_compdb)
+        return {};
+
     const std::filesystem::path bld = build_dir();
     const std::filesystem::path manifest = bld / "ninja" / "build.ninja";
 
-    std::error_code ec;
     if (!std::filesystem::exists(manifest, ec)) {
         return std::unexpected(Error {
             Error::Kind::Config,
             "compile_commands requires a built manifest (run build() first)",
             manifest,
         });
+    }
+
+    /* Fast path: build.ninja is written via write_file_if_changed(), so its mtime
+     * only advances when sources, flags, or the build graph actually changed.
+     * Skip samu_compdb + JSON rewrite when compile_commands.json is already fresh. */
+    if (output_exists && !explicit_compdb) {
+        const auto out_time = std::filesystem::last_write_time(output_path, ec);
+        const auto man_time = std::filesystem::last_write_time(manifest, ec);
+        bool fresh = !ec && out_time >= man_time;
+        if (fresh) {
+            const auto script = cwd_ / "truss.cpp";
+            if (std::filesystem::is_regular_file(script, ec)) {
+                const auto st = std::filesystem::last_write_time(script, ec);
+                if (!ec && st > out_time)
+                    fresh = false;
+            }
+        }
+        if (fresh) {
+            const auto cxx_stamp = cwd_ / "build" / ".truss-cxx";
+            if (std::filesystem::is_regular_file(cxx_stamp, ec)) {
+                const auto st = std::filesystem::last_write_time(cxx_stamp, ec);
+                if (!ec && st > out_time)
+                    fresh = false;
+            }
+        }
+        if (fresh)
+            return {};
     }
 
     /* Generate into a private temp directory so samurai's fopen() never writes
@@ -398,10 +449,132 @@ Result<void> Project::compile_commands(const std::filesystem::path& path) {
     auto fresh = detail::read_file(tmp);
     if (!fresh)
         return std::unexpected(fresh.error());
+
+    /* User projects compile truss.cpp via the truss CLI / amalgamation rather than
+     * build.ninja, so samurai's compdb omits it. Append a truss.cpp entry when
+     * truss.cpp exists in cwd_ and isn't already listed (the truss repo itself lists it). */
+    std::string final_json = *fresh;
+    const std::filesystem::path script_path = cwd_ / "truss.cpp";
+    if (std::filesystem::is_regular_file(script_path, ec)) {
+        auto j = nlohmann::json::parse(*fresh, nullptr, false);
+        if (j.is_array()) {
+            bool has_truss_cpp = false;
+            for (const auto& entry : j) {
+                if (entry.is_object() && entry.contains("file") && entry["file"].is_string()) {
+                    const std::string f = entry["file"].get<std::string>();
+                    if (f == "truss.cpp" || f.ends_with("/truss.cpp")) {
+                        has_truss_cpp = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_truss_cpp) {
+                bool uses_module = false;
+                if (auto script_txt = detail::read_file(script_path)) {
+                    std::string_view sv(*script_txt);
+                    while (!sv.empty()) {
+                        const auto nl = sv.find('\n');
+                        std::string_view line = nl == std::string_view::npos ? sv : sv.substr(0, nl);
+                        sv = nl == std::string_view::npos ? std::string_view {} : sv.substr(nl + 1);
+                        while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                            line.remove_prefix(1);
+                        if (line.starts_with("import truss;")) {
+                            uses_module = true;
+                            break;
+                        }
+                    }
+                }
+
+                std::string cmd;
+                if (!uses_module) {
+                    /* Prefer the exact compiler/stdlib/include-dir recorded by the
+                     * truss CLI bootstrapper in build/.truss-cxx when available. */
+                    std::string cxx;
+                    std::string stdlib_flag;
+                    std::filesystem::path amalgam_dir;
+                    if (auto stamp = detail::read_file(cwd_ / "build" / ".truss-cxx")) {
+                        std::vector<std::string> lines;
+                        std::string_view sv(*stamp);
+                        while (!sv.empty()) {
+                            const auto nl = sv.find('\n');
+                            lines.emplace_back(nl == std::string_view::npos ? sv : sv.substr(0, nl));
+                            sv = nl == std::string_view::npos ? std::string_view {} : sv.substr(nl + 1);
+                        }
+                        if (lines.size() >= 5 && lines[0] == "hdr" && !lines[4].empty()) {
+                            cxx = lines[1];
+                            stdlib_flag = lines[2];
+                            amalgam_dir = lines[4];
+                        }
+                    }
+                    if (amalgam_dir.empty()) {
+                        if (auto amalgam = os::find_truss_amalgam(cwd_))
+                            amalgam_dir = amalgam->parent_path();
+                    }
+                    if (!amalgam_dir.empty()) {
+                        if (cxx.empty()) {
+                            if (const char* env_cxx = std::getenv("CXX"); env_cxx != nullptr && *env_cxx != '\0')
+                                cxx = env_cxx;
+                            else if (auto found = os::find_program({"c++", "clang++", "g++"}))
+                                cxx = found->generic_string();
+                            else
+                                cxx = "c++";
+                        }
+                        if (stdlib_flag.empty()) {
+                            if (const char* env_std = std::getenv("TRUSS_STDLIB");
+                                env_std != nullptr && *env_std != '\0' && std::string_view(env_std) != "default")
+                                stdlib_flag = std::string("-stdlib=") + env_std;
+                        }
+                        cmd = cxx + " -std=c++26";
+                        if (!stdlib_flag.empty())
+                            cmd += " " + stdlib_flag;
+                        cmd += " -DTRUSS_USE_PREBUILT_LIB -I" + amalgam_dir.generic_string() + " -c truss.cpp";
+                    }
+                } else {
+                    std::filesystem::path mod_dir;
+                    if (const char* env_lib = std::getenv("TRUSS_LIB"); env_lib != nullptr && *env_lib != '\0') {
+                        std::filesystem::path p(env_lib);
+                        if (std::filesystem::exists(p / "truss.pcm", ec)
+                            && std::filesystem::exists(p / "truss_api.pcm", ec))
+                            mod_dir = std::move(p);
+                    }
+                    if (mod_dir.empty()) {
+                        const auto& mods = truss_module_paths();
+                        if (!mods.empty())
+                            mod_dir = mods.front();
+                    }
+                    if (!mod_dir.empty()) {
+                        const std::string cxx =
+                            (std::getenv("CXX") != nullptr && *std::getenv("CXX") != '\0') ? std::getenv("CXX")
+                                                                                           : "clang++";
+                        const std::string stdlib =
+                            (std::getenv("TRUSS_STDLIB") != nullptr && *std::getenv("TRUSS_STDLIB") != '\0')
+                                ? std::getenv("TRUSS_STDLIB")
+                                : "libc++";
+                        const std::string m = mod_dir.generic_string();
+                        cmd = cxx + " -std=c++26";
+                        if (stdlib != "default")
+                            cmd += " -stdlib=" + stdlib;
+                        cmd += " -fmodule-file=truss=" + m + "/truss.pcm "
+                               "-fmodule-file=truss:api=" + m + "/truss_api.pcm -c truss.cpp";
+                    }
+                }
+
+                if (!cmd.empty()) {
+                    j.push_back(nlohmann::json {
+                        {"directory", cwd_.generic_string()},
+                        {"command", cmd},
+                        {"file", "truss.cpp"},
+                    });
+                    final_json = j.dump(2) + "\n";
+                }
+            }
+        }
+    }
+
     auto existing = detail::read_file(output_path);
-    if (existing && *existing == *fresh)
+    if (existing && *existing == final_json)
         return {};
-    if (auto r = detail::write_file_if_changed(output_path, *fresh); !r)
+    if (auto r = detail::write_file_if_changed(output_path, final_json); !r)
         return r;
 
     log::success("wrote " + output_path.generic_string());

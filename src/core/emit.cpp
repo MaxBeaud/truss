@@ -287,7 +287,8 @@ std::string import_lib_path(const Target& t, const std::filesystem::path& build_
 }
 
 Result<void> emit_manifest(const Project& proj, std::vector<ResolvedTarget>& resolved,
-                          const std::filesystem::path& build_dir, NinjaWriter& w) {
+                          const std::filesystem::path& build_dir, NinjaWriter& w,
+                          std::vector<std::string>* bmi_outputs) {
 
     TargetIndex by_name;
     for (const auto& r : resolved)
@@ -331,6 +332,8 @@ Result<void> emit_manifest(const Project& proj, std::vector<ResolvedTarget>& res
             NinjaWriter::Edge e;
             e.outputs = {obj};
             e.implicit_outs = {pcm};
+            if (bmi_outputs != nullptr)
+                bmi_outputs->push_back(pcm);
             e.rule = gcc ? "compile_bmi_gcc" : "compile_bmi";
             e.inputs = {src};
             e.implicit_ins = std::move(ins);
@@ -852,8 +855,8 @@ Result<void> emit_manifest(const Project& proj, std::vector<ResolvedTarget>& res
             r.needs_std = false;
             r.needs_std_compat = false;
             for (const auto& u : r.units) {
-                r.needs_std |= std::ranges::find(u.imports, "std") != u.imports.end();
-                r.needs_std_compat |= std::ranges::find(u.imports, "std.compat") != u.imports.end();
+                r.needs_std |= std::ranges::find(u.imports, std::string_view("std")) != u.imports.end();
+                r.needs_std_compat |= std::ranges::find(u.imports, std::string_view("std.compat")) != u.imports.end();
             }
         }
 
@@ -1077,6 +1080,8 @@ Result<void> emit_manifest(const Project& proj, std::vector<ResolvedTarget>& res
             /* the BMI is produced alongside the object: declare it as an
              * implicit output so samu can order consumers against it */
             e.implicit_outs = {b.bmi_path};
+            if (bmi_outputs != nullptr)
+                bmi_outputs->push_back(b.bmi_path);
             e.rule = gcc_modules ? "compile_bmi_gcc" : "compile_bmi";
             e.inputs = {b.source};
             e.implicit_ins = imp->second;

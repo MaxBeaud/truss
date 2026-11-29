@@ -107,6 +107,13 @@ int main() {
         return 1;
     }
 
+    /* truss public API declarations (always visible; define TRUSS_USE_PREBUILT_LIB
+     * when linking against a precompiled libtruss.a / truss_all.o to skip
+     * recompiling the implementation). */
+    process(root / "src/api.cppm");
+
+    body += "\n#ifndef TRUSS_USE_PREBUILT_LIB\n";
+
     /* vendored samurai (samu.c excluded: shim.c replaces its main()).
      * The C sources use C-isms (string literals into char*) that only warn
      * when compiled as C++; silence them for the vendored section only. */
@@ -137,8 +144,7 @@ int main() {
         "#pragma GCC diagnostic pop\n"
         "#endif\n";
 
-    /* truss: public types, internal decls, then implementation units */
-    process(root / "src/api.cppm");
+    /* truss internal decls and implementation units */
     process(root / "src/impl.cppm");
     std::vector<std::filesystem::path> core;
     for (const auto& e : std::filesystem::directory_iterator(root / "src/core"))
@@ -147,6 +153,8 @@ int main() {
     std::ranges::sort(core);
     for (const auto& f : core)
         process(f);
+
+    body += "#endif // TRUSS_USE_PREBUILT_LIB\n";
 
     std::error_code ec;
     std::filesystem::create_directories(root / "build/dist", ec);

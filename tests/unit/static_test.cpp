@@ -562,3 +562,46 @@ TEST_CASE("dry run: compile_commands() writes nothing, a normal run writes it") 
         CHECK(std::filesystem::exists("compile_commands.json"));
     }
 }
+
+TEST_CASE("compile_commands: release build does not overwrite existing debug compile_commands.json") {
+    ScratchDir dir {"compdb-release-pin"};
+    REQUIRE(detail::write_file("app/main.cpp", "int main() { return 0; }\n").has_value());
+    char prog[] = "truss-tests";
+    char rel[] = "release";
+    char compdb[] = "compdb";
+    std::string debug_json;
+    {
+        char* argv[] = {prog};
+        Project proj("compdb-pin", 1, argv);
+        proj.configure(Config().toolchain(Toolchain::LLVM));
+        proj.add_executable("app").sources("app/main.cpp");
+        REQUIRE(proj.build().has_value());
+        REQUIRE(proj.compile_commands().has_value());
+        auto txt = detail::read_file("compile_commands.json");
+        REQUIRE(txt.has_value());
+        debug_json = *txt;
+        CHECK(debug_json.find("build/debug/") != std::string::npos);
+    }
+    {
+        char* argv[] = {prog, rel};
+        Project proj("compdb-pin", 2, argv);
+        proj.configure(Config().toolchain(Toolchain::LLVM));
+        proj.add_executable("app").sources("app/main.cpp");
+        REQUIRE(proj.build().has_value());
+        REQUIRE(proj.compile_commands().has_value());
+        auto txt = detail::read_file("compile_commands.json");
+        REQUIRE(txt.has_value());
+        CHECK(*txt == debug_json);
+    }
+    {
+        /* explicit `release compdb` overrides the debug pin */
+        char* argv[] = {prog, rel, compdb};
+        Project proj("compdb-pin", 3, argv);
+        proj.configure(Config().toolchain(Toolchain::LLVM));
+        proj.add_executable("app").sources("app/main.cpp");
+        REQUIRE(proj.build().has_value());
+        auto txt = detail::read_file("compile_commands.json");
+        REQUIRE(txt.has_value());
+        CHECK(txt->find("build/release/") != std::string::npos);
+    }
+}

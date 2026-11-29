@@ -1,11 +1,14 @@
 // @NAME@ — build script (truss: build your C++ using C++).
 //
-// Compile it once with ./bootstrap.sh, then:
-//   ./truss            build (debug)
-//   ./truss release    optimized build
-//   ./truss test       build + run the is_test() executables
-//   ./truss run        build + run the app
-import truss;
+// Run with the installed `truss` CLI (compiles truss.cpp automatically):
+//   truss            build (debug)
+//   truss release    optimized build
+//   truss test       build + run the is_test() executables
+//   truss run        build + run the app
+//
+// Or standalone with vendored truss_all.hpp:
+//   $CXX -std=c++26 truss.cpp -o truss && ./truss test
+#include "truss_all.hpp"
 
 int main(int argc, char** argv) {
     truss::Project proj("@NAME@", argc, argv);
@@ -26,6 +29,8 @@ int main(int argc, char** argv) {
         .depends_on(core)
         .is_test();
 
-    proj.compile_commands();
-    return proj.build() ? 0 : 1;
+    if (!proj.build())
+        return 1;
+    static_cast<void>(proj.compile_commands());
+    return 0;
 }

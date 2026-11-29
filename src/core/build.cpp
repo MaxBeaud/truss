@@ -946,8 +946,8 @@ Result<void> Project::build() {
             });
 
         for (const auto& u : r.units) {
-            r.needs_std |= std::ranges::find(u.imports, "std") != u.imports.end();
-            r.needs_std_compat |= std::ranges::find(u.imports, "std.compat") != u.imports.end();
+            r.needs_std |= std::ranges::find(u.imports, std::string_view("std")) != u.imports.end();
+            r.needs_std_compat |= std::ranges::find(u.imports, std::string_view("std.compat")) != u.imports.end();
         }
         /* import std; toolchain/standard validation runs inside detail::emit_manifest()
          * after the authoritative compiler scan has refined r.units */
@@ -1034,7 +1034,8 @@ Result<void> Project::build() {
 
     /* generate the manifest */
     NinjaWriter w;
-    if (auto r = detail::emit_manifest(*this, resolved, bld, w); !r)
+    std::vector<std::string> bmi_outputs;
+    if (auto r = detail::emit_manifest(*this, resolved, bld, w, &bmi_outputs); !r)
         return r;
     const std::filesystem::path manifest = bld / "ninja" / "build.ninja";
     /* if_changed: an unchanged manifest keeps its mtime (no disk churn) */
@@ -1157,8 +1158,14 @@ Result<void> Project::build() {
                 return run_samu({});
             if (task == "install")
                 return detail::task_install(tctx);
-            if (task == "compdb")
-                return compile_commands(bld);
+            if (task == "compdb") {
+                /* Build BMI artifacts (including std.pcm) first so clangd does not
+                 * fail with ast_file_not_found on `import std;` / project modules. */
+                if (!bmi_outputs.empty() && !dry_run_)
+                    if (auto r = run_samu(bmi_outputs); !r)
+                        return r;
+                return compile_commands(cwd_);
+            }
             if (task == "why")
                 return detail::task_why(tctx, why_target_);
             if (task == "update")

@@ -17,17 +17,21 @@ import truss;
 #include "cli/init.hpp"
 
 int main(int argc, char** argv) {
-    /* CLI verbs first; outside a truss checkout the self-build below has
-     * nothing to build */
+    /* CLI verbs first; outside a truss checkout, either bootstrap/run the
+     * project's truss.cpp or print top-level usage */
     const std::span<char* const> args(argv, static_cast<std::size_t>(argc));
     if (args.size() >= 2 && std::string_view(args[1]) == "init")
         return truss::cli::init(args.subspan(2));
-    const bool want_help = args.size() >= 2
-        && (std::string_view(args[1]) == "-h" || std::string_view(args[1]) == "--help"
-            || std::string_view(args[1]) == "help");
+    if (args.size() >= 2 && std::string_view(args[1]) == "--bootstrap-only")
+        return truss::cli::run_project(".", {}, true);
     if (std::error_code ec; !std::filesystem::exists("src/api.cppm", ec)) {
-        std::fputs("usage: truss init <project-name>   scaffold a new truss project\n"
-                   "       truss [debug|release] ...   (inside a truss checkout) rebuild truss\n",
+        if (std::filesystem::is_regular_file("truss.cpp", ec))
+            return truss::cli::run_project(".", args.subspan(1));
+        const bool want_help = args.size() >= 2
+            && (std::string_view(args[1]) == "-h" || std::string_view(args[1]) == "--help"
+                || std::string_view(args[1]) == "help");
+        std::fputs("usage: truss init [--vendor] <project-name|.>  scaffold a new truss project\n"
+                   "       truss [debug|release] [cmd...]          build/run the truss.cpp project in cwd\n",
                    want_help ? stdout : stderr);
         return args.size() >= 2 && !want_help ? 2 : 0;
     }

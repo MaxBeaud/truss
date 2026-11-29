@@ -108,9 +108,48 @@ Result<void> task_reload(TaskRunCtx& tctx) {
         }
     }
     if (!truss_rt) {
+        /* User project (no 'truss' executable target): force-rebuild via
+         * bootstrap.sh (legacy) or the installed `truss` CLI on PATH. */
+        const std::filesystem::path bootstrap = tctx.cwd / "bootstrap.sh";
+        if (std::filesystem::is_regular_file(bootstrap, ec)) {
+            if (tctx.dry_run) {
+                log::info("dry run: would rebuild ./truss via bootstrap.sh");
+                return {};
+            }
+            log::info("reloading ./truss from truss.cpp (bootstrap.sh)");
+            auto outcome = run_process(std::vector<std::string> {"sh", bootstrap.string()}, false, tctx.cwd);
+            if (!outcome)
+                return std::unexpected(outcome.error());
+            if (outcome->exit_code != 0)
+                return std::unexpected(Error {
+                    Error::Kind::Command,
+                    "reload: bootstrap.sh exited with " + std::to_string(outcome->exit_code),
+                    bootstrap,
+                });
+            log::success("truss reloaded from truss.cpp. New binary active for next run.");
+            return {};
+        }
+        if (auto installed = os::find_program("truss")) {
+            if (tctx.dry_run) {
+                log::info("dry run: would rebuild build/truss via truss --bootstrap-only");
+                return {};
+            }
+            log::info("reloading build/truss from truss.cpp");
+            auto outcome =
+                run_process(std::vector<std::string> {installed->string(), "--bootstrap-only"}, false, tctx.cwd);
+            if (!outcome)
+                return std::unexpected(outcome.error());
+            if (outcome->exit_code != 0)
+                return std::unexpected(Error {
+                    Error::Kind::Command,
+                    "reload: truss --bootstrap-only exited with " + std::to_string(outcome->exit_code),
+                });
+            log::success("truss reloaded from truss.cpp. New binary active for next run.");
+            return {};
+        }
         return std::unexpected(Error {
             Error::Kind::Config,
-            "reload: no 'truss' executable target found in this project"
+            "reload: no 'truss' executable target, no bootstrap.sh, and no installed 'truss' on PATH"
         });
     }
 

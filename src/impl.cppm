@@ -598,7 +598,8 @@ std::string import_lib_path(const Target& t, const std::filesystem::path& build_
 /// Emit the complete ninja manifest into `w` for all resolved targets.
 /// \ingroup grp_internals
 Result<void> emit_manifest(const Project& proj, std::vector<ResolvedTarget>& resolved,
-                           const std::filesystem::path& build_dir, NinjaWriter& w);
+                           const std::filesystem::path& build_dir, NinjaWriter& w,
+                           std::vector<std::string>* bmi_outputs = nullptr);
 
 /// Execution context passed from `Project::build()` into built-in task handlers.
 /// \ingroup grp_internals

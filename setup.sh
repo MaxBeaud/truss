@@ -25,6 +25,7 @@
 #   ./setup.sh docs               Doxygen reference (build/docs/)
 #
 # Env overrides: CXX (default clang++), CC (default clang),
+#                TRUSS_STDLIB (default libc++; set to 'default' for compiler default),
 #                VCPKG_ROOT (required for the vcpkg example).
 set -euo pipefail
 INVOCATION_DIR=$(pwd)
@@ -36,14 +37,22 @@ usage() {
 }
 CXX="${CXX:-clang++}"
 CC="${CC:-clang}"
+TRUSS_STDLIB="${TRUSS_STDLIB:-libc++}"
+STDLIB_FLAGS=()
+if [ -n "$TRUSS_STDLIB" ] && [ "$TRUSS_STDLIB" != "default" ]; then
+    STDLIB_FLAGS=(-stdlib="$TRUSS_STDLIB")
+fi
 OUT="build/bootstrap"
 BMI="$OUT/bmi"
 OBJ="$OUT/obj"
 
-# Same language settings as truss's own self-host build: C++26 against libc++.
-CXXFLAGS=(-std=c++26 -stdlib=libc++ -g -O1 -Wall -Wextra -Qunused-arguments)
+# Same language settings as truss's own self-host build: C++26 (dev/bootstrap uses -g -O1).
+CXXFLAGS=(-std=c++26 "${STDLIB_FLAGS[@]}" -g -O1 -Wall -Wextra -Qunused-arguments)
+# Release flags for installed / distribution artifacts (-O3, no debug bloat).
+RELEASE_CXXFLAGS=(-std=c++26 "${STDLIB_FLAGS[@]}" -O3 -DNDEBUG -Wall -Wextra -Qunused-arguments)
 # samurai is vendored (documented patches only): C17, no warnings, POSIX feature macros.
 CFLAGS=(-std=gnu17 -g -O1 -w -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L)
+RELEASE_CFLAGS=(-std=gnu17 -O3 -DNDEBUG -w -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L)
 
 # consumer flags: a project compiles its build script against the bootstrap BMI
 # (the primary BMI does not embed the :api partition — pass both)
@@ -72,39 +81,53 @@ cmd_bootstrap() {
     fi
 }
 
-_cmd_bootstrap_impl() {
+_build_truss_lib_into() {
+    local dest="$1"
+    local mode="${2:-dev}"
+    local bmi="$dest/bmi"
+    local obj="$dest/obj"
+    local cxxf=("${CXXFLAGS[@]}")
+    local cf=("${CFLAGS[@]}")
+    if [ "$mode" = "release" ]; then
+        cxxf=("${RELEASE_CXXFLAGS[@]}")
+        cf=("${RELEASE_CFLAGS[@]}")
+    fi
     need_tools
-    rm -rf "$OUT"
-    mkdir -p "$BMI" "$OBJ"
+    rm -rf "$dest"
+    mkdir -p "$bmi" "$obj"
 
     # module interface units (order: api -> impl -> primary)
-    job "$CXX" -c src/api.cppm   "${CXXFLAGS[@]}" \
-        -fmodule-output="$BMI/truss_api.pcm" -o "$OBJ/api.o"
-    job "$CXX" -c src/impl.cppm  "${CXXFLAGS[@]}" \
-        -fmodule-file="truss:api=$BMI/truss_api.pcm" \
-        -fmodule-output="$BMI/truss_impl.pcm" -o "$OBJ/impl.o"
-    job "$CXX" -c src/truss.cppm "${CXXFLAGS[@]}" \
-        -fmodule-file="truss:api=$BMI/truss_api.pcm" \
-        -fmodule-file="truss:impl=$BMI/truss_impl.pcm" \
-        -fmodule-output="$BMI/truss.pcm" -o "$OBJ/truss.o"
+    job "$CXX" -c src/api.cppm   "${cxxf[@]}" \
+        -fmodule-output="$bmi/truss_api.pcm" -o "$obj/api.o"
+    job "$CXX" -c src/impl.cppm  "${cxxf[@]}" \
+        -fmodule-file="truss:api=$bmi/truss_api.pcm" \
+        -fmodule-output="$bmi/truss_impl.pcm" -o "$obj/impl.o"
+    job "$CXX" -c src/truss.cppm "${cxxf[@]}" \
+        -fmodule-file="truss:api=$bmi/truss_api.pcm" \
+        -fmodule-file="truss:impl=$bmi/truss_impl.pcm" \
+        -fmodule-output="$bmi/truss.pcm" -o "$obj/truss.o"
 
     # module implementation units
     for src in src/core/*.cpp; do
-        job "$CXX" -c "$src" "${CXXFLAGS[@]}" -Ivendor/samurai -Ivendor \
-            -fmodule-file="truss=$BMI/truss.pcm" \
-            -fmodule-file="truss:api=$BMI/truss_api.pcm" \
-            -fmodule-file="truss:impl=$BMI/truss_impl.pcm" \
-            -o "$OBJ/$(basename "${src%.cpp}").o"
+        job "$CXX" -c "$src" "${cxxf[@]}" -Ivendor/samurai -Ivendor \
+            -fmodule-file="truss=$bmi/truss.pcm" \
+            -fmodule-file="truss:api=$bmi/truss_api.pcm" \
+            -fmodule-file="truss:impl=$bmi/truss_impl.pcm" \
+            -o "$obj/$(basename "${src%.cpp}").o"
     done
 
     # vendored samurai (samu.c excluded: its main() is replaced by the shim)
     for src in vendor/samurai/*.c src/samu/shim.c; do
         [ "$(basename "$src")" = samu.c ] && continue
-        job "$CC" -c "$src" "${CFLAGS[@]}" -Ivendor/samurai -o "$OBJ/samu_$(basename "${src%.c}").o"
+        job "$CC" -c "$src" "${cf[@]}" -Ivendor/samurai -o "$obj/samu_$(basename "${src%.c}").o"
     done
 
-    ar rcs "$OUT/libtruss.a" "$OBJ"/*.o
-    echo "setup: built $OUT/libtruss.a + $OUT/bmi/truss.pcm"
+    ar rcs "$dest/libtruss.a" "$obj"/*.o
+    echo "setup: built $dest/libtruss.a + $dest/bmi/truss.pcm ($mode)"
+}
+
+_cmd_bootstrap_impl() {
+    _build_truss_lib_into "$OUT" dev
 }
 
 # Copy the bootstrap outputs a command consumes into $1, under the bootstrap
@@ -146,7 +169,7 @@ cmd_build() {
     mapfile -t flags < <(consumer_flags)
     mkdir -p "$INVOCATION_DIR/build"
     local depfile="$INVOCATION_DIR/build/truss.d"
-    job "$CXX" -std=c++26 -stdlib=libc++ "${flags[@]}" -MMD -MF "$depfile" \
+    job "$CXX" -std=c++26 "${STDLIB_FLAGS[@]}" "${flags[@]}" -MMD -MF "$depfile" \
         "$PWD/truss.cpp" "$OUT/libtruss.a" -o "$INVOCATION_DIR/truss"
     # second depfile rule (same as the init template): the truss artifacts the
     # executable was built against, so a rebuilt lib/BMI also invalidates ./truss
@@ -207,7 +230,7 @@ cmd_unit() {
 run_example() {
     local ex="$1"; shift
     mapfile -t flags < <(consumer_flags)
-    job "$CXX" -std=c++26 -stdlib=libc++ "${flags[@]}" \
+    job "$CXX" -std=c++26 "${STDLIB_FLAGS[@]}" "${flags[@]}" \
         "examples/$ex/truss.cpp" "$OUT/libtruss.a" -o "examples/$ex/truss"
     ( cd "examples/$ex" && ./truss "$@" )
 }
@@ -236,7 +259,13 @@ cmd_examples() {
         || { echo "setup: cross-host './truss test' did not warn about the skipped cross test" >&2; return 1; }
 }
 
-# --- installed-tool flow: stage a prefix, build against it --------------------
+# --- installed-tool flow: stage a prefix (-O3), build against it --------------
+build_amalgam_header() {
+    mkdir -p "$OUT"
+    job "$CXX" -std=c++26 tools/amalgamate.cpp -o "$OUT/amalgamate"
+    "./$OUT/amalgamate"
+}
+
 cmd_install() {
     # The installed-tool default is the standard user prefix (~/.local), so
     # `truss` lands on PATH (~/.local/bin) instead of inside a checkout.
@@ -245,25 +274,28 @@ cmd_install() {
     if [[ "$prefix" != /* ]]; then
         prefix="$INVOCATION_DIR/$prefix"
     fi
-    cmd_bootstrap
-    local SNAP="build/install-snap.$$"
-    snapshot_bootstrap "$SNAP"
+    local STAGE="build/install-stage.$$"
+    trap "rm -rf '$STAGE'" RETURN
+    _build_truss_lib_into "$STAGE" release
+    build_amalgam_header
     local lib_dest="$prefix/lib/truss"
     local bin_dest="$prefix/bin"
-    mkdir -p "$lib_dest" "$bin_dest"
-    cp "$SNAP/libtruss.a" "$lib_dest/libtruss.a"
-    cp "$SNAP/truss.pcm" "$lib_dest/truss.pcm"
-    cp "$SNAP/truss_api.pcm" "$lib_dest/truss_api.pcm"
+    local share_dest="$prefix/share/truss"
+    mkdir -p "$lib_dest" "$bin_dest" "$share_dest"
+    cp "$STAGE/libtruss.a" "$lib_dest/libtruss.a"
+    cp "$STAGE/bmi/truss.pcm" "$lib_dest/truss.pcm"
+    cp "$STAGE/bmi/truss_api.pcm" "$lib_dest/truss_api.pcm"
+    cp "build/dist/truss_all.hpp" "$share_dest/truss_all.hpp"
 
-    # Build the truss CLI (truss.cpp carries `truss init` in every build)
-    job "$CXX" -std=c++26 -stdlib=libc++ \
-        -fmodule-file=truss="$SNAP/truss.pcm" \
-        -fmodule-file=truss:api="$SNAP/truss_api.pcm" \
-        truss.cpp "$SNAP/libtruss.a" -o "$bin_dest/truss"
-    rm -rf "$SNAP"
-    
-    echo "setup: staged libtruss.a + truss.pcm + truss_api.pcm into $lib_dest"
-    echo "setup: installed truss binary to $bin_dest/truss"
+    # Build the truss CLI with -O3 (truss.cpp carries `truss init` and project bootstrap)
+    job "$CXX" -std=c++26 "${STDLIB_FLAGS[@]}" -O3 -DNDEBUG \
+        -fmodule-file=truss="$STAGE/bmi/truss.pcm" \
+        -fmodule-file=truss:api="$STAGE/bmi/truss_api.pcm" \
+        truss.cpp "$STAGE/libtruss.a" -o "$bin_dest/truss"
+
+    echo "setup: staged -O3 libtruss.a + BMIs into $lib_dest"
+    echo "setup: staged truss_all.hpp into $share_dest"
+    echo "setup: installed -O3 truss binary to $bin_dest/truss"
     case ":$PATH:" in
         *":$bin_dest:"*) ;;
         *) echo "setup: note: $bin_dest is not on PATH; add it to run 'truss' from anywhere" ;;
@@ -273,38 +305,61 @@ cmd_install() {
 cmd_installed() {
     local prefix="$OUT/prefix"
     cmd_install "$prefix"
-    job "$CXX" -std=c++26 -stdlib=libc++ \
+    job "$CXX" -std=c++26 "${STDLIB_FLAGS[@]}" \
         -fmodule-file=truss="$prefix/lib/truss/truss.pcm" \
         -fmodule-file=truss:api="$prefix/lib/truss/truss_api.pcm" \
         examples/installed/truss.cpp "$prefix/lib/truss/libtruss.a" \
         -o examples/installed/truss
     ( cd examples/installed && ./truss test )
 
-    # `truss init` from the installed CLI: scaffold, bootstrap against the
-    # staged modules (found next to the binary), build + run its tests
+    # `truss init` from the installed CLI: scaffold (no bootstrap.sh), day-zero
+    # compile_commands.json for all targets, build + run its tests via `truss`
     local scratch="$OUT/init-check"
     local cli="$PWD/$prefix/bin/truss"
     rm -rf "$scratch"; mkdir -p "$scratch"
-    ( cd "$scratch" && "$cli" init demo-app && cd demo-app && ./bootstrap.sh && ./truss test )
+    ( cd "$scratch" && "$cli" init demo-app )
+    [ ! -e "$scratch/demo-app/bootstrap.sh" ] \
+        || { echo "setup: truss init should not generate bootstrap.sh" >&2; return 1; }
+    [ -f "$scratch/demo-app/compile_commands.json" ] \
+        || { echo "setup: truss init did not generate day-zero compile_commands.json" >&2; return 1; }
+    grep -q "src/core/core.cpp" "$scratch/demo-app/compile_commands.json" \
+        || { echo "setup: day-zero compile_commands.json missing src/core/core.cpp" >&2; return 1; }
+    grep -q "truss.cpp" "$scratch/demo-app/compile_commands.json" \
+        || { echo "setup: day-zero compile_commands.json missing truss.cpp" >&2; return 1; }
+    ( cd "$scratch/demo-app" && "$cli" test )
 
-    # self-rebuild: an edited truss.cpp is recompiled (bootstrap.sh) + re-exec'd
+    # Release builds must not clobber the Debug compile_commands.json
+    local before_cc after_cc
+    before_cc=$(cat "$scratch/demo-app/compile_commands.json")
+    ( cd "$scratch/demo-app" && "$cli" release )
+    after_cc=$(cat "$scratch/demo-app/compile_commands.json")
+    [ "$before_cc" = "$after_cc" ] \
+        || { echo "setup: release build overwrote Debug compile_commands.json" >&2; return 1; }
+
+    # self-rebuild: an edited truss.cpp is recompiled + re-exec'd via installed truss
     local out
-    out=$(cd "$scratch/demo-app" && sleep 1 && touch truss.cpp && ./truss test 2>&1)
+    out=$(cd "$scratch/demo-app" && sleep 1 && touch truss.cpp && "$cli" test 2>&1)
     printf '%s\n' "$out"
-    [[ $out == *"rebuilt ./truss from truss.cpp"* ]] \
+    [[ $out == *"rebuilt build/truss from truss.cpp"* ]] \
         || { echo "setup: stale build script was not rebuilt" >&2; return 1; }
 
-    # ... and so is an edited header it includes (listed in build/truss.d, bootstrap -MMD)
+    # ... and so is an edited header it includes (listed in build/truss.d, -MMD)
     out=$(cd "$scratch/demo-app" && sleep 1 && echo '// header' > build_extra.hpp \
-        && sed -i '1i #include "build_extra.hpp"' truss.cpp && ./truss test 2>&1)
-    [[ $out == *"rebuilt ./truss from truss.cpp"* ]] \
+        && sed -i '1i #include "build_extra.hpp"' truss.cpp && "$cli" test 2>&1)
+    [[ $out == *"rebuilt build/truss from truss.cpp"* ]] \
         || { echo "setup: truss.cpp edit (adding a header) was not rebuilt" >&2; return 1; }
     grep -q build_extra.hpp "$scratch/demo-app/build/truss.d" \
         || { echo "setup: build/truss.d does not list the included header" >&2; return 1; }
-    out=$(cd "$scratch/demo-app" && sleep 1 && touch build_extra.hpp && ./truss test 2>&1)
+    out=$(cd "$scratch/demo-app" && sleep 1 && touch build_extra.hpp && "$cli" test 2>&1)
     printf '%s\n' "$out"
-    [[ $out == *"rebuilt ./truss from truss.cpp"* ]] \
+    [[ $out == *"rebuilt build/truss from truss.cpp"* ]] \
         || { echo "setup: header change was not rebuilt via build/truss.d" >&2; return 1; }
+
+    # `truss init --vendor`: copies truss_all.hpp for zero-install standalone builds
+    ( cd "$scratch" && "$cli" init --vendor vendored-app )
+    [ -f "$scratch/vendored-app/truss_all.hpp" ] \
+        || { echo "setup: truss init --vendor did not copy truss_all.hpp" >&2; return 1; }
+    ( cd "$scratch/vendored-app" && "$CXX" -std=c++26 truss.cpp -o truss && ./truss test )
 }
 
 # --- dist: portable truss binary via the self-host graph ------------------------
@@ -325,11 +380,15 @@ cmd_dist() {
 # --- amalgamation: single-header drop-in --------------------------------------
 cmd_amalgam() {
     need_tools
-    mkdir -p "$OUT"
-    job "$CXX" -std=c++26 tools/amalgamate.cpp -o "$OUT/amalgamate"
-    "./$OUT/amalgamate"
+    build_amalgam_header
     job "$CXX" -std=c++26 -Wall -Wextra -Ibuild/dist examples/amalgam/truss.cpp -o examples/amalgam/truss
     ( cd examples/amalgam && ./truss test )
+    # Verify compiler-agnosticism with g++ when available
+    if command -v g++ >/dev/null 2>&1; then
+        job g++ -std=c++26 -Wall -Wextra -Ibuild/dist examples/amalgam/truss.cpp -o examples/amalgam/truss-gcc
+        ( cd examples/amalgam && ./truss-gcc test )
+        rm -f examples/amalgam/truss-gcc
+    fi
 }
 
 cmd_test() {
@@ -422,8 +481,8 @@ cmd_bench() {
     local dir="build/bench/fixture"
     gen_bench_fixture "$dir"
     mapfile -t flags < <(consumer_flags)
-    job "$CXX" -std=c++26 -stdlib=libc++ "${flags[@]}" "$dir/truss.cpp" "$OUT/libtruss.a" -o "$dir/truss" >/dev/null
-    [ -f examples/modules/truss ] || job "$CXX" -std=c++26 -stdlib=libc++ "${flags[@]}" \
+    job "$CXX" -std=c++26 "${STDLIB_FLAGS[@]}" "${flags[@]}" "$dir/truss.cpp" "$OUT/libtruss.a" -o "$dir/truss" >/dev/null
+    [ -f examples/modules/truss ] || job "$CXX" -std=c++26 "${STDLIB_FLAGS[@]}" "${flags[@]}" \
         examples/modules/truss.cpp "$OUT/libtruss.a" -o examples/modules/truss >/dev/null
 
     echo "bench: 60 TUs (30 core + 20 mid + 10 app), $(nproc) jobs, ms (median)"
