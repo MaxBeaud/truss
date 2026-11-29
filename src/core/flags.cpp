@@ -407,6 +407,8 @@ Result<FlagSet> build_flags(const TargetTriple& triple, BuildMode mode,
     if (triple.stdlib != StdLib::Default && !msvc && triple.family == CompilerFamily::Clang)
         add(fs.compile, triple.stdlib == StdLib::Libcxx ? "-stdlib=libc++" : "-stdlib=libstdc++");
     add_both(target_flag(triple));
+    if (!msvc && !triple.sysroot.empty())
+        add_both("--sysroot=" + sh_dq(triple.sysroot));
     if (msvc) {
         add(fs.compile, "/utf-8 /EHsc /nologo");
         add(fs.compile_c, "/utf-8 /nologo"); /* C++ exception model: C++ sources only */
@@ -487,6 +489,8 @@ Result<LinkFlags> link_flags(const TargetTriple& triple, BuildMode mode, DebugIn
 
     LinkFlags lf;
     add(lf.driver, target_flag(triple));
+    if (triple.family != CompilerFamily::Msvc && !triple.sysroot.empty())
+        add(lf.driver, "--sysroot=" + sh_dq(triple.sysroot));
     if (!triple.linker.empty())
         add(lf.driver, "-fuse-ld=" + triple.linker);
     const Hardening hard = resolve_hardening(hardening);

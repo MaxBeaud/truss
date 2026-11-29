@@ -139,8 +139,14 @@ TEST_CASE("import std: toolchains without libc++ modules are a Config error") {
         proj.configure(Config().compiler("clang++").stdlib(StdLib::Libstdcxx));
         proj.add_executable("app").sources("app/main.cpp");
         auto r = proj.build();
-        REQUIRE_FALSE(r.has_value());
-        CHECK(r.error().kind == Error::Kind::Config);
+        if (gcc_std_module_available()) {
+            /* clang + libstdc++ 15+ ships libstdc++.modules.json: valid now */
+            INFO((r ? "ok" : r.error().message));
+            CHECK(r.has_value());
+        } else {
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error().kind == Error::Kind::Toolchain);
+        }
     }
 }
 
@@ -319,6 +325,36 @@ TEST_CASE("import std + modules: GCC end to end (mapper, partitions, std.gcm)") 
     const bool greet_cmi = std::filesystem::exists("build/debug/obj/x64-linux-gcc/greet/bmi/greet.gcm")
                         || std::filesystem::exists("build/debug/obj/x64-linux-gcc/lib/greet.gcm");
     CHECK(greet_cmi);
+    const auto bin = std::filesystem::current_path() / "build/debug/bin" / tdir;
+    auto run = os::run({(bin / "app").string()});
+    REQUIRE(run.has_value());
+    CHECK(run->exit_code == 0);
+}
+
+TEST_CASE("import std: clang + libstdc++ 15+ end to end") {
+    if (!os::program_exists("clang++") || !gcc_std_module_available()) {
+        MESSAGE("clang++ or libstdc++.modules.json unavailable, skipping");
+        return;
+    }
+    ScratchDir scratch {"clang-libstdcxx-std"};
+    REQUIRE(detail::write_file("app/main.cpp",
+                               "import std;\n"
+                               "int main() { std::println(\"clang+libstdc++: {}\", 42); return 0; }\n")
+                .has_value());
+    char prog[] = "truss-tests";
+    char* argv[] = {prog};
+    Project proj("clang-libstdcxx-std", 1, argv);
+    proj.configure(Config().compiler("clang++").stdlib(StdLib::Libstdcxx));
+    proj.add_executable("app").sources("app/main.cpp").cpp_standard(CppStandard::Cpp23);
+    auto r = proj.build();
+    INFO((r ? "ok" : r.error().message));
+    REQUIRE(r.has_value());
+
+    const std::string tdir = detail::triple_dir(
+        *detail::apply_config(Config().compiler("clang++").stdlib(StdLib::Libstdcxx), host_triple()));
+    auto std_pcm = fs::glob("build/debug/std/*-libstdcxx*/std.pcm");
+    REQUIRE(std_pcm.has_value());
+    CHECK(std_pcm->size() == 1);
     const auto bin = std::filesystem::current_path() / "build/debug/bin" / tdir;
     auto run = os::run({(bin / "app").string()});
     REQUIRE(run.has_value());

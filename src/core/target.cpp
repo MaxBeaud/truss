@@ -103,6 +103,20 @@ Result<TargetTriple> apply_config(const Config& conf, const TargetTriple& base) 
         t.os = pt.os;
     }
 
+    if (!conf.sysroot().empty()) {
+        if (is_zig(t))
+            return std::unexpected(Error {
+                Error::Kind::Config,
+                "sysroot() cannot be used with zig: `zig c++` bundles its own sysroots",
+            });
+        if (t.family == CompilerFamily::Msvc)
+            return std::unexpected(Error {
+                Error::Kind::Config,
+                "sysroot() cannot be used with MSVC targets (use include_dirs()/link_paths() for Windows SDK/CRT paths)",
+            });
+        t.sysroot = conf.sysroot();
+    }
+
     if (t.stdlib != StdLib::Default && is_zig(t))
         return std::unexpected(Error {
             Error::Kind::Config,

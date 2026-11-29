@@ -186,6 +186,15 @@ struct FetchOptions {
     int timeout {900};
 };
 
+/// Options for foreign build-system dependencies (`cmake()`, `meson()`, `make()`).
+struct ForeignBuildOptions {
+    std::string name;                        ///< target name (default: directory basename)
+    std::vector<std::string> configure_args; ///< extra args forwarded to cmake/meson/make
+    std::vector<std::string> libs;           ///< explicit link library names (optional)
+    std::vector<std::string> include_dirs;   ///< extra include directories (optional)
+    std::string install_target {"install"};  ///< make install target (empty skips install)
+};
+
 /// A fetched dependency materialized under `build/\<mode\>/packages/\<name\>`.
 struct Package {
     std::string name;           ///< package name as requested
@@ -342,6 +351,9 @@ struct TargetTriple {
     /// Emitted as `--target=` (clang/clang-cl) or `-target` (zig); GCC
     /// cross-compiles through a target-prefixed driver instead (Config error).
     std::string target;
+    /// Cross-compilation sysroot directory ("" = none), emitted as `--sysroot=`
+    /// on compile and link lines for Clang and GCC.
+    std::string sysroot;
 };
 
 /// Triple of the machine truss itself runs on (compiler from $CXX when set).
@@ -716,6 +728,10 @@ public:
      */
     Config& target(std::string triple) { target_ = std::move(triple); return *this; }
 
+    /// Cross-compilation sysroot directory, emitted as `--sysroot=` on compile
+    /// and link lines for Clang and GCC (refused on Zig and MSVC).
+    Config& sysroot(std::string path) { sysroot_ = std::move(path); return *this; }
+
     /// Compiler cache launcher (e.g. "ccache", "sccache") prefixed to compile
     /// commands; "" disables it. Default: auto-detect ccache then sccache on PATH.
     /// GCC/Clang families only (MSVC compile rules never use a launcher);
@@ -753,11 +769,12 @@ public:
     bool launcher_set() const { return launcher_set_; }
     StdLib stdlib() const { return stdlib_; }
     const std::string& target() const { return target_; }
+    const std::string& sysroot() const { return sysroot_; }
     const std::string& runner() const { return runner_; }
     bool runner_set() const { return runner_set_; }
 
 private:
-    std::string compiler_, linker_, ar_, launcher_, target_, runner_;
+    std::string compiler_, linker_, ar_, launcher_, target_, sysroot_, runner_;
     bool launcher_set_ {false};
     bool runner_set_ {false};
     StdLib stdlib_ {StdLib::Default};
@@ -2027,6 +2044,16 @@ public:
      */
     Result<TargetRef> add_subdirectory(const Package& pkg) { return add_subdirectory(pkg.dir); }
 
+    /// Build a CMake project under `dir` (cached by manifest + mode + triple)
+    /// and import its installed libraries and headers as a `TargetRef`.
+    Result<TargetRef> cmake(const std::filesystem::path& dir, ForeignBuildOptions opts = {});
+    /// Build a Meson project under `dir` (cached by manifest + mode + triple)
+    /// and import its installed libraries and headers as a `TargetRef`.
+    Result<TargetRef> meson(const std::filesystem::path& dir, ForeignBuildOptions opts = {});
+    /// Build a Makefile project under `dir` (cached by manifest + mode + triple)
+    /// and import its installed libraries and headers as a `TargetRef`.
+    Result<TargetRef> make(const std::filesystem::path& dir, ForeignBuildOptions opts = {});
+
     /**
      * \brief conan 2: runs `conan install` on the conanfile (path to
      * conanfile.txt/.py or its directory), or generates one from versioned
@@ -2160,6 +2187,7 @@ private:
     friend class SystemLibBuilder;
 
     Result<TargetRef> resolve_system_lib(const SystemLibSpec& spec);
+    Result<TargetRef> add_truss_subproject(const std::filesystem::path& abs, const std::string& name);
     void record_dep_error(Error e) {
         if (!dep_error_)
             dep_error_ = std::move(e);
@@ -2265,6 +2293,12 @@ private:
     std::vector<std::string> test_tags_;        /* --tag filters for `test` */
     std::optional<std::filesystem::path> install_prefix_; /* --prefix PATH for `install` */
     bool install_strip_ {false};                /* --strip for `install` */
+    std::string why_target_;                    /* `why <target>` query */
+    bool update_mode_ {false};                  /* `update [dep...]` */
+    std::vector<std::string> update_targets_;   /* empty = all floating deps */
+    std::vector<std::string> fetched_packages_; /* package names passed to fetch/fetch_all */
+    std::size_t updated_count_ {0};             /* packages refreshed during `update` */
+    std::optional<std::filesystem::path> export_graph_path_; /* internal --export-graph for subprojects */
     std::vector<std::string> run_args_; /* after `--`, forwarded by run */
     std::optional<std::filesystem::path> build_root_;
     std::optional<Error> cli_error_;

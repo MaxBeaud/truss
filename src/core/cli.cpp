@@ -158,6 +158,8 @@ constexpr std::string_view kHelp =
     "  install          install targets marked install() to --prefix (default ~/.local)\n"
     "  uninstall        remove files recorded in build/<mode>/install_manifest.txt\n"
     "  compdb           write compile_commands.json\n"
+    "  why NAME         show why a target is built (dependency paths from all)\n"
+    "  update [NAME...] refresh floating fetch() pins in truss.lock\n"
     "  reload           rebuild the truss binary (truss checkout only)\n"
     "  task NAME        build, then run a task registered with proj.task(...)\n"
     "  task list        list the registered tasks with their descriptions\n"
@@ -200,6 +202,15 @@ Project::Project(std::string name, std::span<char* const> argv) : name_(std::mov
         cli_error_ = Error {Error::Kind::Io, "failed to determine current working directory"};
     }
 
+    const auto is_cmd_or_flag = [](std::string_view tok) {
+        return tok.starts_with('-')
+            || tok == "debug" || tok == "release"
+            || tok == "build" || tok == "test" || tok == "run" || tok == "clean"
+            || tok == "options" || tok == "configure" || tok == "presets"
+            || tok == "compdb" || tok == "why" || tok == "update" || tok == "reload"
+            || tok == "install" || tok == "uninstall" || tok == "task" || tok == "help";
+    };
+
     for (size_t i = 1; i < argv.size(); ++i) {
         const std::string_view a = argv[i];
         if (a == "debug") mode_ = BuildMode::Debug;
@@ -228,6 +239,10 @@ Project::Project(std::string name, std::span<char* const> argv) : name_(std::mov
             if (++i >= argv.size()) { cli_error_ = Error {Error::Kind::Config, "--build-dir requires a path"}; continue; }
             build_root_ = argv[i];
         }
+        else if (a == "--export-graph") {
+            if (++i >= argv.size()) { cli_error_ = Error {Error::Kind::Config, "--export-graph requires a path"}; continue; }
+            export_graph_path_ = argv[i];
+        }
         else if (a == "--prefix") {
             if (++i >= argv.size()) { cli_error_ = Error {Error::Kind::Config, "--prefix requires a path"}; continue; }
             install_prefix_ = argv[i];
@@ -243,16 +258,8 @@ Project::Project(std::string name, std::span<char* const> argv) : name_(std::mov
             selected_preset_ = argv[i];
         }
         else if (a == "--tag") {
-            auto is_tag_stop = [](std::string_view tok) {
-                return tok.starts_with('-')
-                    || tok == "debug" || tok == "release"
-                    || tok == "build" || tok == "test" || tok == "run" || tok == "clean"
-                    || tok == "options" || tok == "configure" || tok == "presets"
-                    || tok == "compdb" || tok == "reload" || tok == "install"
-                    || tok == "uninstall" || tok == "task" || tok == "help";
-            };
             std::size_t added = 0;
-            while (i + 1 < argv.size() && !is_tag_stop(argv[i + 1])) {
+            while (i + 1 < argv.size() && !is_cmd_or_flag(argv[i + 1])) {
                 const std::string_view tok = argv[++i];
                 if (tok == "!") {
                     cli_error_ = Error {Error::Kind::Config, "--tag '!': tag name after '!' cannot be empty"};
@@ -301,6 +308,20 @@ Project::Project(std::string name, std::span<char* const> argv) : name_(std::mov
                 Error::Kind::Config,
                 "unknown option '" + std::string(a) + "' (see truss --help)",
             };
+        }
+        else if (a == "why") {
+            if (i + 1 >= argv.size() || std::string_view(argv[i + 1]).starts_with('-')) {
+                cli_error_ = Error {Error::Kind::Config, "why requires a target name (e.g. ./truss why core)"};
+            } else {
+                why_target_ = argv[++i];
+                requested_tasks_.emplace_back("why");
+            }
+        }
+        else if (a == "update") {
+            update_mode_ = true;
+            requested_tasks_.emplace_back("update");
+            while (i + 1 < argv.size() && !is_cmd_or_flag(argv[i + 1]))
+                update_targets_.emplace_back(argv[++i]);
         }
         else if (a == "task") {
             /* `task NAME` runs a user task; `task` / `task list` lists them */

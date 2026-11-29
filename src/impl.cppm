@@ -546,6 +546,101 @@ Result<void> run_uninstall(const std::filesystem::path& cwd,
                            const std::optional<std::filesystem::path>& prefix_opt,
                            bool dry_run);
 
+/* --- resolved build graph, manifest emission, and task dispatch ---------- */
+
+/// A module interface/partition unit (.cppm/.ixx) compiled to a BMI + object.
+/// \ingroup grp_internals
+struct BmiUnit {
+    std::string source;      ///< relative path
+    std::string module_name; ///< e.g. "math" or "math:part"
+    std::string bmi_path;    ///< `objdir/bmi/<name>.pcm` (':' -> '_')
+    std::string object;      ///< `objdir/<source>.o`
+};
+
+/// A resolved target in one subgraph: everything the emitter and tasks need.
+/// \ingroup grp_internals
+struct ResolvedTarget {
+    Target* target {};
+    std::string subgraph;                        ///< per-triple subgraph name ("" = single-config)
+    TargetTriple triple;
+    std::vector<std::string> cxx_sources, c_sources; ///< relative to cwd
+    std::vector<BmiUnit> bmis;
+    std::vector<ModuleUnitInfo> units;           ///< all C++ sources, scanned
+    std::string objdir, output;                  ///< relative to cwd
+    std::string implib;                          ///< Windows import lib for shared libs
+    std::string static_twin;                     ///< shared lib archived for static_deps() consumers
+    std::vector<std::string> cmd_outputs;        ///< CustomCommand: resolved output paths
+    bool needs_std {};                           ///< some unit does `import std;`
+    bool needs_std_compat {};                    ///< some unit does `import std.compat;`
+};
+
+/// Split a whitespace-delimited command prefix into argv words.
+/// \ingroup grp_internals
+std::vector<std::string> split_words(std::string_view s);
+
+/// True when a path/name contains no shell, ninja, or MRI metacharacters or control chars.
+/// \ingroup grp_internals
+bool path_is_safe(std::string_view s);
+/// Overload accepting std::filesystem::path.
+/// \ingroup grp_internals
+bool path_is_safe(const std::filesystem::path& p);
+
+/// Artifact output path under `build_dir` following the target OS and compiler family.
+/// \ingroup grp_internals
+std::string output_path_for(const Target& t, const std::filesystem::path& build_dir,
+                            const std::string& triple_dir, const TargetTriple& triple);
+
+/// Windows shared-library import-lib path under `build_dir/lib/<triple_dir>/`.
+/// \ingroup grp_internals
+std::string import_lib_path(const Target& t, const std::filesystem::path& build_dir,
+                            const std::string& triple_dir, const TargetTriple& triple);
+
+/// Emit the complete ninja manifest into `w` for all resolved targets.
+/// \ingroup grp_internals
+Result<void> emit_manifest(const Project& proj, std::vector<ResolvedTarget>& resolved,
+                           const std::filesystem::path& build_dir, NinjaWriter& w);
+
+/// Execution context passed from `Project::build()` into built-in task handlers.
+/// \ingroup grp_internals
+struct TaskRunCtx {
+    const std::filesystem::path& cwd;
+    const std::filesystem::path& bld;
+    const std::vector<ResolvedTarget>& resolved;
+    const std::string& for_selector;
+    const std::string& first_subgraph;
+    std::size_t subgraph_count {0};
+    const std::vector<std::string>& only_targets;
+    const std::vector<std::string>& test_tags;
+    const std::vector<std::string>& run_args;
+    const std::optional<std::filesystem::path>& install_prefix;
+    bool install_strip {false};
+    bool dry_run {false};
+    std::function<const Config&(const std::string&)> config_for;
+    std::function<bool(const std::string&, const std::string&)> target_selected;
+    std::function<Result<void>(std::span<const std::string>)> run_samu;
+};
+
+/// Execute `install` task.
+/// \ingroup grp_internals
+Result<void> task_install(TaskRunCtx& tctx);
+/// Execute `reload` task.
+/// \ingroup grp_internals
+Result<void> task_reload(TaskRunCtx& tctx);
+/// Execute `test` task.
+/// \ingroup grp_internals
+Result<void> task_test(TaskRunCtx& tctx);
+/// Execute `run` task.
+/// \ingroup grp_internals
+Result<void> task_run(TaskRunCtx& tctx);
+/// Compute human-readable dependency path lines from all to query for why.
+/// \ingroup grp_internals
+Result<std::vector<std::string>> explain_why(const std::vector<ResolvedTarget>& resolved,
+                                             std::string_view for_selector,
+                                             std::string_view query);
+/// Execute `why` task (prints dependency paths to stdout without invoking samurai).
+/// \ingroup grp_internals
+Result<void> task_why(TaskRunCtx& tctx, std::string_view query);
+
 } // namespace truss::detail
 
 /// \}

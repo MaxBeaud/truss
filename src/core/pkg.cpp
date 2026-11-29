@@ -556,10 +556,24 @@ std::string lowercase_copy(std::string_view s) {
     return out;
 }
 
+/* Query the resolved 40-hex HEAD commit of a cached git checkout (best-effort). */
+std::string git_head_commit(const std::filesystem::path& repo_dir) {
+    auto res = detail::run_process_stdout(
+        std::vector<std::string> {"git", "-C", repo_dir.generic_string(), "rev-parse", "HEAD"}, 30);
+    if (!res || res->exit_code != 0)
+        return {};
+    std::string sha = res->output;
+    while (!sha.empty() && std::isspace(static_cast<unsigned char>(sha.back())))
+        sha.pop_back();
+    return looks_like_commit(sha) ? lowercase_copy(sha) : std::string {};
+}
+
 /* cache + materialize (no lockfile I/O): worker-thread safe — every job
  * touches its own dest, caches are per-package, log lines are single printfs */
 Result<void> materialize_fetch(const std::string& pkg_name, const FetchOptions& opts,
-                               const std::filesystem::path& dest) {
+                               const std::filesystem::path& dest,
+                               bool force_update = false,
+                               std::string* resolved_commit = nullptr) {
     const auto root = cache_root();
     std::error_code ec;
     if (!opts.git.empty()) {
@@ -575,8 +589,10 @@ Result<void> materialize_fetch(const std::string& pkg_name, const FetchOptions& 
         const std::string cache_id =
             flat_tag + "-" + detail::sha256_bytes(opts.git + "\n" + opts.tag).substr(0, 12);
         const std::filesystem::path git_cache = root / "git" / pkg_name / cache_id;
+        if (force_update)
+            std::filesystem::remove_all(git_cache, ec);
         if (!std::filesystem::exists(git_cache, ec)) {
-            log::info("fetching " + pkg_name + " (" + opts.git + " @ " + opts.tag + ")");
+            log::info((force_update ? "updating " : "fetching ") + pkg_name + " (" + opts.git + " @ " + opts.tag + ")");
             if (auto r = detail::make_dirs(git_cache.parent_path()); !r)
                 return std::unexpected(r.error());
             /* git_fetch verifies the symlink escape check before publishing
@@ -584,6 +600,8 @@ Result<void> materialize_fetch(const std::string& pkg_name, const FetchOptions& 
             if (auto r = git_fetch(opts.git, opts.tag, git_cache, opts.timeout); !r)
                 return std::unexpected(r.error());
         }
+        if (resolved_commit)
+            *resolved_commit = git_head_commit(git_cache);
         std::filesystem::remove_all(dest, ec);
         return detail::copy_tree(git_cache, dest);
     }
@@ -667,10 +685,13 @@ Result<std::vector<Package>> Project::fetch_all(std::vector<std::pair<std::strin
 
     struct Job {
         std::string name;
+        std::string base_pin;
         std::string pin;
+        std::string resolved_commit;
         std::filesystem::path dest;
-        bool offline {false};   /* lockfile pin hit: nothing to do */
-        bool fetched {false};   /* materialized by this call: needs a lock entry */
+        bool offline {false};      /* lockfile pin hit: nothing to do */
+        bool force_update {false}; /* `./truss update`: evict git cache & re-resolve */
+        bool fetched {false};      /* materialized by this call: needs a lock entry */
         Result<void> outcome {};
     };
     const std::filesystem::path lock_file = cwd_ / "truss.lock";
@@ -690,13 +711,33 @@ Result<std::vector<Package>> Project::fetch_all(std::vector<std::pair<std::strin
     jobs.reserve(requests.size());
     std::error_code ec;
     for (auto& [name, opts] : requests) {
+        if (!std::ranges::contains(fetched_packages_, name))
+            fetched_packages_.push_back(name);
         Job job;
         job.name = name;
-        /* pin git packages by url@tag (changing the repo URL must invalidate
-         * the pin) and tarballs by lowercase sha256 */
-        job.pin = opts.git.empty() ? lowercase_copy(opts.sha256) : (opts.git + "@" + opts.tag);
+        /* pin git packages by url@tag (plus optional #commit-sha written on
+         * update/fetch) and tarballs by lowercase sha256 */
+        const bool is_git = !opts.git.empty();
+        const bool content_pinned = !is_git || looks_like_commit(opts.tag);
+        job.base_pin = is_git ? (opts.git + "@" + opts.tag) : lowercase_copy(opts.sha256);
+        job.pin = job.base_pin;
         job.dest = build_dir() / "packages" / name;
         const auto pin_it = lock.find(lock_key(name));
+        const bool pin_matches = pin_it != lock.end()
+            && (pin_it->second == job.base_pin
+                || (is_git && !content_pinned && pin_it->second.starts_with(job.base_pin + "#")));
+        if (pin_matches)
+            job.pin = pin_it->second;
+
+        const bool want_update = update_mode_
+            && (update_targets_.empty() || std::ranges::contains(update_targets_, name));
+        if (want_update && content_pinned) {
+            log::info("update: '" + name + "' is content-pinned; skipping");
+        } else if (want_update) {
+            job.force_update = true;
+            job.pin = job.base_pin;
+        }
+
         /* the completion marker (written after a full materialize) must be
          * present AND carry this run's pin: a dest materialized under an old
          * pin must not pass as fetched */
@@ -704,7 +745,7 @@ Result<std::vector<Package>> Project::fetch_all(std::vector<std::pair<std::strin
             auto marker = detail::read_file(j.dest / ".truss-ok");
             return marker && *marker == j.pin;
         };
-        job.offline = pin_it != lock.end() && pin_it->second == job.pin
+        job.offline = !job.force_update && pin_matches
                       && marker_ok(job) && std::filesystem::exists(job.dest, ec);
         jobs.push_back(std::move(job));
     }
@@ -721,8 +762,15 @@ Result<std::vector<Package>> Project::fetch_all(std::vector<std::pair<std::strin
                 for (size_t i = t; i < jobs.size(); i += nthreads) {
                     if (jobs[i].offline)
                         continue;
-                    jobs[i].outcome = materialize_fetch(jobs[i].name, requests[i].second, jobs[i].dest);
+                    const bool is_floating_git =
+                        !requests[i].second.git.empty() && !looks_like_commit(requests[i].second.tag);
+                    jobs[i].outcome = materialize_fetch(
+                        jobs[i].name, requests[i].second, jobs[i].dest,
+                        jobs[i].force_update,
+                        is_floating_git ? &jobs[i].resolved_commit : nullptr);
                     if (jobs[i].outcome) {
+                        if (is_floating_git && !jobs[i].resolved_commit.empty())
+                            jobs[i].pin = jobs[i].base_pin + "#" + jobs[i].resolved_commit;
                         /* completion marker for the offline fast path */
                         auto stamp = detail::write_file(jobs[i].dest / ".truss-ok", jobs[i].pin);
                         if (!stamp)
@@ -739,11 +787,16 @@ Result<std::vector<Package>> Project::fetch_all(std::vector<std::pair<std::strin
             return std::unexpected(job.outcome.error());
 
     bool lock_dirty = false;
-    for (const auto& job : jobs)
+    for (const auto& job : jobs) {
+        if (job.force_update && job.fetched) {
+            ++updated_count_;
+            log::info("updated " + job.name + " (" + job.pin + ")");
+        }
         if (job.fetched && lock[lock_key(job.name)] != job.pin) {
             lock[lock_key(job.name)] = job.pin;
             lock_dirty = true;
         }
+    }
     if (lock_dirty)
         if (auto r = detail::write_lockfile(lock_file, lock); !r)
             return std::unexpected(r.error());
@@ -778,6 +831,14 @@ Result<TargetRef> Project::add_subdirectory(const std::filesystem::path& dir) {
                 "add_subdirectory: a target named '" + name + "' already exists (pick a distinct directory name)",
             });
         }
+    }
+    /* nested truss.cpp subproject: build it as an isolated child project
+     * inheriting mode, toolchain, and scoped -D options */
+    if (std::filesystem::is_regular_file(abs / "truss.cpp", ec)) {
+        auto sub = add_truss_subproject(abs, name);
+        if (sub)
+            subdir_target_names_.push_back(name);
+        return sub;
     }
 
     const std::string rel = std::filesystem::relative(abs, cwd_, ec).generic_string();
@@ -1112,10 +1173,11 @@ Result<TargetRef> Project::vcpkg(std::vector<std::string> packages) {
         });
     }
 
-    const TargetTriple triple = host_triple();
-    if (triple.os != Os::Linux)
-        return std::unexpected(Error {Error::Kind::Toolchain, "the vcpkg integration currently supports Linux only"});
-    /* an unmapped architecture must not silently install x64 packages */
+    auto resolved_triple = detail::apply_config(config_, host_triple());
+    if (!resolved_triple)
+        return std::unexpected(resolved_triple.error());
+    const TargetTriple& triple = *resolved_triple;
+    /* Map the resolved target triple (not just host_triple()) to a vcpkg triplet. */
     std::string arch;
     switch (triple.arch) {
     case Arch::X64: arch = "x64"; break;
@@ -1127,14 +1189,25 @@ Result<TargetRef> Project::vcpkg(std::vector<std::string> packages) {
             "the vcpkg integration has no triplet for this architecture",
         });
     }
-    const std::string triplet = arch + "-linux";
+    std::string os_suffix;
+    switch (triple.os) {
+    case Os::Linux: os_suffix = "linux"; break;
+    case Os::Windows: os_suffix = (triple.family == CompilerFamily::Msvc) ? "windows" : "mingw-static"; break;
+    case Os::MacOS: os_suffix = "osx"; break;
+    default:
+        return std::unexpected(Error {
+            Error::Kind::Toolchain,
+            "the vcpkg integration has no triplet for this target OS",
+        });
+    }
+    const std::string triplet = arch + "-" + os_suffix;
 
     const std::filesystem::path install_root = build_dir() / "vcpkg_installed";
     const std::filesystem::path tdir = install_root / triplet;
 
     /* configure skip: unchanged vcpkg.json + surviving install tree means
      * re-running vcpkg install could not change anything (~1-3 s saved) */
-    const std::filesystem::path spec_path = build_dir() / "packages" / "vcpkg-truss-spec.json";
+    const std::filesystem::path spec_path = build_dir() / "packages" / ("vcpkg-truss-spec-" + triplet + ".json");
     std::string fingerprint;
     if (auto fp = fs::sha256_file(manifest); fp)
         fingerprint = *fp + "-" + triplet;
