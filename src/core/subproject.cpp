@@ -167,28 +167,97 @@ Result<TargetRef> Project::add_truss_subproject(const std::filesystem::path& abs
     }
 
     if (need_compile) {
-        const auto& mod_paths = truss_module_paths();
-        std::filesystem::path truss_pcm, api_pcm, libtruss;
-        for (const auto& mp : mod_paths) {
-            const std::string fn = mp.filename().generic_string();
-            if (fn == "truss.pcm") truss_pcm = mp;
-            else if (fn == "truss_api.pcm") api_pcm = mp;
-            else if (fn == "libtruss.a") libtruss = mp;
+        bool uses_module = false;
+        if (auto script_txt = detail::read_file(script)) {
+            std::string_view sv(*script_txt);
+            while (!sv.empty()) {
+                const auto nl = sv.find('\n');
+                std::string_view line = nl == std::string_view::npos ? sv : sv.substr(0, nl);
+                sv = nl == std::string_view::npos ? std::string_view {} : sv.substr(nl + 1);
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                    line.remove_prefix(1);
+                if (line.starts_with("import truss;")) {
+                    uses_module = true;
+                    break;
+                }
+            }
         }
-        if (truss_pcm.empty() || api_pcm.empty() || libtruss.empty())
-            return std::unexpected(Error {
-                Error::Kind::Toolchain,
-                "add_subdirectory('" + name + "'): cannot locate truss module artifacts "
-                "(truss.pcm, truss_api.pcm, libtruss.a) to compile nested truss.cpp",
-                script,
-            });
-        const std::vector<std::string> compile_argv {
-            "clang++", "-std=c++26", "-stdlib=libc++",
-            "-fmodule-file=truss=" + truss_pcm.generic_string(),
-            "-fmodule-file=truss:api=" + api_pcm.generic_string(),
-            script.generic_string(), libtruss.generic_string(),
-            "-o", sub_bin.generic_string(),
-        };
+
+        std::vector<std::string> compile_argv;
+        if (!uses_module) {
+            auto amalgam = os::find_truss_amalgam(abs);
+            if (!amalgam)
+                return std::unexpected(Error {
+                    Error::Kind::Toolchain,
+                    "add_subdirectory('" + name + "'): cannot locate truss_all.hpp to compile nested truss.cpp",
+                    script,
+                });
+            std::string cxx;
+            if (auto env_cxx = os::env("CXX"); env_cxx && !env_cxx->empty())
+                cxx = std::move(*env_cxx);
+            else if (auto found = os::find_program({"g++", "c++", "clang++"}))
+                cxx = found->generic_string();
+            else
+                return std::unexpected(Error {
+                    Error::Kind::Toolchain,
+                    "add_subdirectory('" + name + "'): no C++ compiler found (set CXX)",
+                    script,
+                });
+            bool is_clang = detail::family_from_compiler_name(cxx) == CompilerFamily::Clang;
+            if (!is_clang) {
+                if (auto ver = os::capture({cxx, "--version"}); ver && ver->exit_code == 0)
+                    is_clang = ver->output.find("clang") != std::string::npos
+                            || ver->output.find("Clang") != std::string::npos;
+            }
+            compile_argv = {cxx, "-std=c++26"};
+            if (auto env_std = os::env("TRUSS_STDLIB");
+                env_std && !env_std->empty() && *env_std != "default") {
+                if (is_clang)
+                    compile_argv.push_back("-stdlib=" + *env_std);
+                else if (*env_std != "libstdc++")
+                    return std::unexpected(Error {
+                        Error::Kind::Toolchain,
+                        "add_subdirectory('" + name + "'): compiler '" + cxx +
+                            "' does not support TRUSS_STDLIB=" + *env_std,
+                        script,
+                    });
+            }
+            compile_argv.push_back("-I" + amalgam->parent_path().generic_string());
+            compile_argv.push_back(script.generic_string());
+            compile_argv.push_back("-o");
+            compile_argv.push_back(sub_bin.generic_string());
+        } else {
+            const auto& mod_paths = truss_module_paths();
+            std::filesystem::path truss_pcm, api_pcm, libtruss;
+            for (const auto& mp : mod_paths) {
+                if (std::filesystem::exists(mp / "truss.pcm", ec)
+                    && std::filesystem::exists(mp / "truss_api.pcm", ec)
+                    && std::filesystem::exists(mp / "libtruss.a", ec)) {
+                    truss_pcm = mp / "truss.pcm";
+                    api_pcm = mp / "truss_api.pcm";
+                    libtruss = mp / "libtruss.a";
+                    break;
+                }
+            }
+            if (truss_pcm.empty() || api_pcm.empty() || libtruss.empty())
+                return std::unexpected(Error {
+                    Error::Kind::Toolchain,
+                    "add_subdirectory('" + name + "'): cannot locate truss module artifacts "
+                    "(truss.pcm, truss_api.pcm, libtruss.a) to compile nested truss.cpp",
+                    script,
+                });
+            const std::string cxx = os::env("CXX").value_or("clang++");
+            const std::string stdlib = os::env("TRUSS_STDLIB").value_or("libc++");
+            compile_argv = {cxx, "-std=c++26"};
+            if (!stdlib.empty() && stdlib != "default")
+                compile_argv.push_back("-stdlib=" + stdlib);
+            compile_argv.push_back("-fmodule-file=truss=" + truss_pcm.generic_string());
+            compile_argv.push_back("-fmodule-file=truss:api=" + api_pcm.generic_string());
+            compile_argv.push_back(script.generic_string());
+            compile_argv.push_back(libtruss.generic_string());
+            compile_argv.push_back("-o");
+            compile_argv.push_back(sub_bin.generic_string());
+        }
         auto cres = detail::run_process(compile_argv, true, abs, 120);
         if (!cres)
             return std::unexpected(cres.error());

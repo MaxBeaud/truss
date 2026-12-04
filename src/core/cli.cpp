@@ -514,15 +514,23 @@ Result<void> Project::compile_commands(const std::filesystem::path& path) {
                         if (cxx.empty()) {
                             if (const char* env_cxx = std::getenv("CXX"); env_cxx != nullptr && *env_cxx != '\0')
                                 cxx = env_cxx;
-                            else if (auto found = os::find_program({"c++", "clang++", "g++"}))
+                            else if (auto found = os::find_program({"g++", "c++", "clang++"}))
                                 cxx = found->generic_string();
                             else
-                                cxx = "c++";
+                                cxx = "g++";
                         }
                         if (stdlib_flag.empty()) {
                             if (const char* env_std = std::getenv("TRUSS_STDLIB");
-                                env_std != nullptr && *env_std != '\0' && std::string_view(env_std) != "default")
-                                stdlib_flag = std::string("-stdlib=") + env_std;
+                                env_std != nullptr && *env_std != '\0' && std::string_view(env_std) != "default") {
+                                bool is_clang = detail::family_from_compiler_name(cxx) == CompilerFamily::Clang;
+                                if (!is_clang) {
+                                    if (auto ver = os::capture({cxx, "--version"}); ver && ver->exit_code == 0)
+                                        is_clang = ver->output.find("clang") != std::string::npos
+                                                || ver->output.find("Clang") != std::string::npos;
+                                }
+                                if (is_clang)
+                                    stdlib_flag = std::string("-stdlib=") + env_std;
+                            }
                         }
                         cmd = cxx + " -std=c++26";
                         if (!stdlib_flag.empty())

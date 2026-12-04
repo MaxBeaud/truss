@@ -30,22 +30,22 @@ namespace init_detail {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"
 #endif
-inline constexpr char kTrussCpp[] = {
+inline constexpr unsigned char kTrussCpp[] = {
 #embed "templates/init/truss.cpp.in"
 };
-inline constexpr char kCoreHpp[] = {
+inline constexpr unsigned char kCoreHpp[] = {
 #embed "templates/init/core.hpp.in"
 };
-inline constexpr char kCoreCpp[] = {
+inline constexpr unsigned char kCoreCpp[] = {
 #embed "templates/init/core.cpp.in"
 };
-inline constexpr char kMainCpp[] = {
+inline constexpr unsigned char kMainCpp[] = {
 #embed "templates/init/main.cpp.in"
 };
-inline constexpr char kTestCpp[] = {
+inline constexpr unsigned char kTestCpp[] = {
 #embed "templates/init/test_core.cpp.in"
 };
-inline constexpr char kGitignore[] = {
+inline constexpr unsigned char kGitignore[] = {
 #embed "templates/init/gitignore.in"
 };
 #if defined(__clang__)
@@ -54,21 +54,19 @@ inline constexpr char kGitignore[] = {
 
 struct Template {
     std::string_view path; /* relative to the project dir; @NAME@ expanded */
-    std::string_view body;
+    std::span<const unsigned char> body;
 };
-
-template <std::size_t N>
-consteval std::string_view text(const char (&bytes)[N]) { return {bytes, N}; }
 
 inline constexpr std::array kTemplates {
-    Template {"truss.cpp", text(kTrussCpp)},
-    Template {"include/@NAME@/core.hpp", text(kCoreHpp)},
-    Template {"src/core/core.cpp", text(kCoreCpp)},
-    Template {"src/app/main.cpp", text(kMainCpp)},
-    Template {"tests/test_core.cpp", text(kTestCpp)},
-    Template {".gitignore", text(kGitignore)},
+    Template {"truss.cpp", kTrussCpp},
+    Template {"include/@NAME@/core.hpp", kCoreHpp},
+    Template {"src/core/core.cpp", kCoreCpp},
+    Template {"src/app/main.cpp", kMainCpp},
+    Template {"tests/test_core.cpp", kTestCpp},
+    Template {".gitignore", kGitignore},
 };
-static_assert(kTemplates[0].body.starts_with("// @NAME@"), "init templates not embedded");
+static_assert(kTemplates[0].body.size() >= 9 && kTemplates[0].body[0] == '/' && kTemplates[0].body[1] == '/',
+              "init templates not embedded");
 
 inline std::string expand(std::string_view text, std::span<const std::pair<std::string_view, std::string>> vars) {
     std::string out;
@@ -140,24 +138,62 @@ inline std::string identifier(std::string_view name) {
 
 struct HostToolchain {
     std::string cxx;
+    std::string version_line;
     std::string stdlib_flag; /* empty => compiler native default */
+    bool is_clang = false;
 };
+
+inline bool contains_icase(std::string_view hay, std::string_view needle) {
+    if (needle.empty() || needle.size() > hay.size())
+        return false;
+    for (std::size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            const char a = (hay[i + j] >= 'A' && hay[i + j] <= 'Z') ? static_cast<char>(hay[i + j] + 32) : hay[i + j];
+            const char b = (needle[j] >= 'A' && needle[j] <= 'Z') ? static_cast<char>(needle[j] + 32) : needle[j];
+            if (a != b) {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+            return true;
+    }
+    return false;
+}
 
 inline Result<HostToolchain> resolve_host_toolchain() {
     HostToolchain tc;
     if (auto env_cxx = os::env("CXX"); env_cxx && !env_cxx->empty()) {
         tc.cxx = std::move(*env_cxx);
-    } else if (auto found = os::find_program({"c++", "clang++", "g++"})) {
+    } else if (auto found = os::find_program({"g++", "c++", "clang++"})) {
         tc.cxx = fs::generic_str(*found);
     } else {
         return std::unexpected(Error {
             Error::Kind::Toolchain,
-            "no C++ compiler found (tried $CXX, c++, clang++, g++); set CXX to your compiler",
+            "no C++ compiler found (tried $CXX, g++, c++, clang++); set CXX to your compiler",
         });
+    }
+    tc.version_line = tc.cxx;
+    if (auto ver = os::capture({tc.cxx, "--version"}); ver && ver->exit_code == 0) {
+        const auto nl = ver->output.find('\n');
+        tc.version_line = nl == std::string::npos ? ver->output : ver->output.substr(0, nl);
+        tc.is_clang = contains_icase(tc.version_line, "clang");
+    } else {
+        tc.is_clang = contains_icase(std::filesystem::path(tc.cxx).filename().generic_string(), "clang");
     }
     if (auto env_stdlib = os::env("TRUSS_STDLIB");
         env_stdlib && !env_stdlib->empty() && *env_stdlib != "default") {
-        tc.stdlib_flag = "-stdlib=" + *env_stdlib;
+        if (tc.is_clang) {
+            tc.stdlib_flag = "-stdlib=" + *env_stdlib;
+        } else if (*env_stdlib != "libstdc++") {
+            return std::unexpected(Error {
+                Error::Kind::Toolchain,
+                "compiler '" + tc.cxx + "' does not support TRUSS_STDLIB=" + *env_stdlib +
+                    " (only clang accepts -stdlib=; use 'libstdc++' or 'default' with GCC)",
+            });
+        }
+        /* GCC uses libstdc++ natively and rejects -stdlib=libstdc++; leave empty. */
     }
     return tc;
 }
@@ -257,17 +293,11 @@ inline std::filesystem::path cache_root(const std::filesystem::path& project_dir
 inline Result<std::filesystem::path> ensure_cached_lib(const std::filesystem::path& amalgam,
                                                        const HostToolchain& tc,
                                                        const std::filesystem::path& project_dir) {
-    auto ver = os::capture({tc.cxx, "--version"});
-    std::string ver_line = tc.cxx;
-    if (ver && ver->exit_code == 0) {
-        const auto nl = ver->output.find('\n');
-        ver_line = nl == std::string::npos ? ver->output : ver->output.substr(0, nl);
-    }
     auto amalgam_text = fs::read_text(amalgam);
     if (!amalgam_text)
         return std::unexpected(amalgam_text.error());
 
-    const std::array<std::string_view, 3> hash_parts {ver_line, tc.stdlib_flag, *amalgam_text};
+    const std::array<std::string_view, 3> hash_parts {tc.version_line, tc.stdlib_flag, *amalgam_text};
     const std::string key = fnv1a64_hex(hash_parts);
     const std::filesystem::path dir = cache_root(project_dir) / key;
     const std::filesystem::path lib_path = dir / "libtruss.a";
@@ -601,7 +631,8 @@ inline int init(std::span<char* const> args) {
     }};
     for (const Template& t : kTemplates) {
         const std::filesystem::path path = dir / expand(t.path, vars);
-        if (auto r = fs::write_text(path, expand(t.body, vars)); !r) {
+        const std::string_view body(reinterpret_cast<const char*>(t.body.data()), t.body.size());
+        if (auto r = fs::write_text(path, expand(body, vars)); !r) {
             log::error(r.error());
             return 1;
         }
