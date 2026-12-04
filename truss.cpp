@@ -7,12 +7,30 @@
 // This file is also the CLI front-end (`truss init`, and the usage printed
 // outside a checkout): cli/init.hpp is compiled into every binary, with its
 // templates #embed'ed (~3 KB). `truss-dist` differs only in static linking.
-import truss;
+//
+// Standard headers must precede `import truss;` for GCC C++20/26 modules
+// (including the ones used by cli/init.hpp so their guards are already set).
+#include <unistd.h>
 
+#include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <expected>
 #include <filesystem>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <system_error>
+#include <vector>
+
+#ifdef TRUSS_USE_AMALGAM
+#include "truss_all.hpp"
+#else
+import truss;
+#endif
 
 #include "cli/init.hpp"
 

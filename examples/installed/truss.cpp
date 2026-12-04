@@ -1,15 +1,14 @@
 // installed — example: truss as an installed tool.
 //
-// This fixture has NO vendored truss source. The build script below is
-// compiled against the staged artifacts from `./bootstrap.sh --install`:
+// This fixture has NO vendored truss source. Run it with the installed `truss`
+// CLI (`./setup.sh install`, compiler- and stdlib-agnostic):
 //
-//   clang++ -std=c++26 -stdlib=libc++ \
-//       -fmodule-file=truss=<prefix>/lib/truss/truss.pcm \
-//       -fmodule-file=truss:api=<prefix>/lib/truss/truss_api.pcm \
-//       truss.cpp <prefix>/lib/truss/libtruss.a -o truss
+//   truss test
 //
-// (libtruss.a + the BMIs are always built on your machine — no prebuilts.)
-import truss;
+// `truss` locates share/truss/truss_all.hpp next to its install prefix, caches
+// a per-toolchain -O3 libtruss.a under ~/.cache/truss/lib/, and compiles
+// truss.cpp -> build/truss on demand.
+#include "truss_all.hpp"
 
 #include <cstdio>
 

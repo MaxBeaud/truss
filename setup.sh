@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # truss — single entry point for building, testing and installing truss.
-# Plain clang++/clang only; no build system required (truss builds itself via
-# ./truss once built). All generated output lives under build/.
+# Plain C++26 compiler (clang++ or g++); no build system required (truss builds
+# itself via ./truss once built). All generated output lives under build/.
 #
 # Typical flow:
 #   ./setup.sh build && ./truss debug && ./truss test
 #
 # build & install:
 #   ./setup.sh build              libtruss.a + BMIs (reused when fresh) + ./truss
-#   ./setup.sh install [prefix]   stage libtruss.a + BMIs + truss CLI (default ~/.local)
+#   ./setup.sh install [prefix]   install -O3 truss CLI + truss_all.hpp (default ~/.local; any C++26 compiler)
 #   ./setup.sh dist               portable truss binary (static libstdc++) -> build/dist/bin/truss
 #   ./setup.sh clean              delete all generated output
 #
@@ -24,8 +24,10 @@
 #   ./setup.sh bench              build-system benchmarks (build/bench/)
 #   ./setup.sh docs               Doxygen reference (build/docs/)
 #
-# Env overrides: CXX (default clang++), CC (default clang),
-#                TRUSS_STDLIB (default libc++; set to 'default' for compiler default),
+# Env overrides: CXX (default g++, falling back to c++/clang++),
+#                CC (default gcc/clang/cc matching CXX),
+#                TRUSS_STDLIB (default|libstdc++|libc++; emitted as -stdlib= on clang,
+#                              GCC always uses libstdc++ and rejects libc++),
 #                VCPKG_ROOT (required for the vcpkg example).
 set -euo pipefail
 INVOCATION_DIR=$(pwd)
@@ -35,41 +37,99 @@ usage() {
     # print the header comment block, robust to header edits (no fixed line range)
     awk 'NR > 1 && $0 !~ /^#/ && $0 !~ /^$/ { exit } NR > 1 { print }' "$0" | sed 's/^# \{0,1\}//'
 }
-CXX="${CXX:-clang++}"
-CC="${CC:-clang}"
-TRUSS_STDLIB="${TRUSS_STDLIB:-libc++}"
+if [ -z "${CXX:-}" ]; then
+    if command -v g++ >/dev/null 2>&1; then
+        CXX=g++
+    elif command -v c++ >/dev/null 2>&1; then
+        CXX=c++
+    elif command -v clang++ >/dev/null 2>&1; then
+        CXX=clang++
+    else
+        CXX=g++
+    fi
+fi
+
+cxx_is_clang() {
+    "$CXX" --version 2>/dev/null | grep -qi 'clang'
+}
+
+if [ -z "${CC:-}" ]; then
+    if cxx_is_clang && command -v clang >/dev/null 2>&1; then
+        CC=clang
+    elif command -v gcc >/dev/null 2>&1; then
+        CC=gcc
+    elif command -v cc >/dev/null 2>&1; then
+        CC=cc
+    elif command -v clang >/dev/null 2>&1; then
+        CC=clang
+    else
+        CC=gcc
+    fi
+fi
+
 STDLIB_FLAGS=()
-if [ -n "$TRUSS_STDLIB" ] && [ "$TRUSS_STDLIB" != "default" ]; then
-    STDLIB_FLAGS=(-stdlib="$TRUSS_STDLIB")
+INSTALL_STDLIB_FLAGS=()
+CLANG_WARN_FLAGS=()
+if cxx_is_clang; then
+    CLANG_WARN_FLAGS=(-Qunused-arguments)
+    MOD_STDLIB="${TRUSS_STDLIB:-libc++}"
+    if [ -n "$MOD_STDLIB" ] && [ "$MOD_STDLIB" != "default" ]; then
+        STDLIB_FLAGS=(-stdlib="$MOD_STDLIB")
+    fi
+    if [ -n "${TRUSS_STDLIB:-}" ] && [ "$TRUSS_STDLIB" != "default" ]; then
+        INSTALL_STDLIB_FLAGS=(-stdlib="$TRUSS_STDLIB")
+    fi
+else
+    if [ -n "${TRUSS_STDLIB:-}" ] && [ "$TRUSS_STDLIB" != "default" ] && [ "$TRUSS_STDLIB" != "libstdc++" ]; then
+        echo "setup: '$CXX' does not support TRUSS_STDLIB=$TRUSS_STDLIB (use 'libstdc++' or 'default')" >&2
+        exit 1
+    fi
 fi
 OUT="build/bootstrap"
 BMI="$OUT/bmi"
 OBJ="$OUT/obj"
 
 # Same language settings as truss's own self-host build: C++26 (dev/bootstrap uses -g -O1).
-CXXFLAGS=(-std=c++26 "${STDLIB_FLAGS[@]}" -g -O1 -Wall -Wextra -Qunused-arguments)
+CXXFLAGS=(-std=c++26 "${STDLIB_FLAGS[@]}" -g -O1 -Wall -Wextra "${CLANG_WARN_FLAGS[@]}")
 # Release flags for installed / distribution artifacts (-O3, no debug bloat).
-RELEASE_CXXFLAGS=(-std=c++26 "${STDLIB_FLAGS[@]}" -O3 -DNDEBUG -Wall -Wextra -Qunused-arguments)
+RELEASE_CXXFLAGS=(-std=c++26 "${STDLIB_FLAGS[@]}" -O3 -DNDEBUG -Wall -Wextra "${CLANG_WARN_FLAGS[@]}")
 # samurai is vendored (documented patches only): C17, no warnings, POSIX feature macros.
 CFLAGS=(-std=gnu17 -g -O1 -w -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L)
 RELEASE_CFLAGS=(-std=gnu17 -O3 -DNDEBUG -w -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L)
 
+write_gcc_module_map() {
+    local bmi_abs="$1"
+    [[ "$bmi_abs" == /* ]] || bmi_abs="$PWD/$bmi_abs"
+    printf 'truss:api %s/truss_api.gcm\ntruss:impl %s/truss_impl.gcm\ntruss %s/truss.gcm\n' \
+        "$bmi_abs" "$bmi_abs" "$bmi_abs" > "$bmi_abs/module.map"
+}
+
 # consumer flags: a project compiles its build script against the bootstrap BMI
-# (the primary BMI does not embed the :api partition — pass both)
+# (Clang: -fmodule-file for primary + :api; GCC: -fmodules + module mapper)
 consumer_flags() {
-    printf '%s\n' \
-        "-fmodule-file=truss=$BMI/truss.pcm" \
-        "-fmodule-file=truss:api=$BMI/truss_api.pcm"
+    if cxx_is_clang; then
+        printf '%s\n' \
+            "-fmodule-file=truss=$BMI/truss.pcm" \
+            "-fmodule-file=truss:api=$BMI/truss_api.pcm"
+    else
+        printf '%s\n' \
+            "-fmodules" \
+            "-fmodule-mapper=$PWD/$BMI/module.map"
+    fi
+}
+
+need_cxx() {
+    command -v "$CXX" >/dev/null 2>&1 || { echo "setup: '$CXX' not found (C++26 compiler required)" >&2; exit 1; }
 }
 
 need_tools() {
-    command -v "$CXX" >/dev/null 2>&1 || { echo "setup: '$CXX' not found (clang++ required)" >&2; exit 1; }
-    command -v "$CC"  >/dev/null 2>&1 || { echo "setup: '$CC' not found (clang required)"  >&2; exit 1; }
+    need_cxx
+    command -v "$CC" >/dev/null 2>&1 || { echo "setup: '$CC' not found (C compiler required)" >&2; exit 1; }
 }
 
 job() { printf '  %s\n' "$*"; "$@"; }
 
-# --- bootstrap: libtruss.a + module BMIs with plain clang++ -------------------
+# --- bootstrap: libtruss.a + module BMIs with plain $CXX ----------------------
 cmd_bootstrap() {
     # serialize against a concurrent `./setup.sh` (or a self-rebuild spawning
     # `setup.sh build`): the body wipes and recreates $OUT
@@ -96,25 +156,39 @@ _build_truss_lib_into() {
     rm -rf "$dest"
     mkdir -p "$bmi" "$obj"
 
-    # module interface units (order: api -> impl -> primary)
-    job "$CXX" -c src/api.cppm   "${cxxf[@]}" \
-        -fmodule-output="$bmi/truss_api.pcm" -o "$obj/api.o"
-    job "$CXX" -c src/impl.cppm  "${cxxf[@]}" \
-        -fmodule-file="truss:api=$bmi/truss_api.pcm" \
-        -fmodule-output="$bmi/truss_impl.pcm" -o "$obj/impl.o"
-    job "$CXX" -c src/truss.cppm "${cxxf[@]}" \
-        -fmodule-file="truss:api=$bmi/truss_api.pcm" \
-        -fmodule-file="truss:impl=$bmi/truss_impl.pcm" \
-        -fmodule-output="$bmi/truss.pcm" -o "$obj/truss.o"
-
-    # module implementation units
-    for src in src/core/*.cpp; do
-        job "$CXX" -c "$src" "${cxxf[@]}" -Ivendor/samurai -Ivendor \
-            -fmodule-file="truss=$bmi/truss.pcm" \
+    if cxx_is_clang; then
+        # module interface units (order: api -> impl -> primary)
+        job "$CXX" -c src/api.cppm   "${cxxf[@]}" \
+            -fmodule-output="$bmi/truss_api.pcm" -o "$obj/api.o"
+        job "$CXX" -c src/impl.cppm  "${cxxf[@]}" \
+            -fmodule-file="truss:api=$bmi/truss_api.pcm" \
+            -fmodule-output="$bmi/truss_impl.pcm" -o "$obj/impl.o"
+        job "$CXX" -c src/truss.cppm "${cxxf[@]}" \
             -fmodule-file="truss:api=$bmi/truss_api.pcm" \
             -fmodule-file="truss:impl=$bmi/truss_impl.pcm" \
-            -o "$obj/$(basename "${src%.cpp}").o"
-    done
+            -fmodule-output="$bmi/truss.pcm" -o "$obj/truss.o"
+
+        # module implementation units
+        for src in src/core/*.cpp; do
+            job "$CXX" -c "$src" "${cxxf[@]}" -Ivendor/samurai -Ivendor \
+                -fmodule-file="truss=$bmi/truss.pcm" \
+                -fmodule-file="truss:api=$bmi/truss_api.pcm" \
+                -fmodule-file="truss:impl=$bmi/truss_impl.pcm" \
+                -o "$obj/$(basename "${src%.cpp}").o"
+        done
+    else
+        # GCC modules: mapper pins all three .gcm files; -x c++ is needed for .cppm
+        write_gcc_module_map "$bmi"
+        local gmod=(-fmodules -fmodule-mapper="$PWD/$bmi/module.map")
+        job "$CXX" -c -x c++ src/api.cppm   "${cxxf[@]}" "${gmod[@]}" -o "$obj/api.o"
+        job "$CXX" -c -x c++ src/impl.cppm  "${cxxf[@]}" "${gmod[@]}" -o "$obj/impl.o"
+        job "$CXX" -c -x c++ src/truss.cppm "${cxxf[@]}" "${gmod[@]}" -o "$obj/truss.o"
+
+        for src in src/core/*.cpp; do
+            job "$CXX" -c "$src" "${cxxf[@]}" "${gmod[@]}" -Ivendor/samurai -isystem vendor \
+                -o "$obj/$(basename "${src%.cpp}").o"
+        done
+    fi
 
     # vendored samurai (samu.c excluded: its main() is replaced by the shim)
     for src in vendor/samurai/*.c src/samu/shim.c; do
@@ -123,7 +197,10 @@ _build_truss_lib_into() {
     done
 
     ar rcs "$dest/libtruss.a" "$obj"/*.o
-    echo "setup: built $dest/libtruss.a + $dest/bmi/truss.pcm ($mode)"
+    printf '%s|%s\n' "$CXX" "${STDLIB_FLAGS[*]}" > "$dest/.toolchain"
+    local bmi_ext="pcm"
+    cxx_is_clang || bmi_ext="gcm"
+    echo "setup: built $dest/libtruss.a + $dest/bmi/truss.$bmi_ext ($mode)"
 }
 
 _cmd_bootstrap_impl() {
@@ -137,15 +214,19 @@ snapshot_bootstrap() {
     local dest="$1"
     rm -rf "$dest"; mkdir -p "$dest"
     mkdir -p build
-    if command -v flock >/dev/null 2>&1; then
-        ( flock 9
-          cp "$OUT/libtruss.a" "$dest/"
-          cp "$OUT"/bmi/*.pcm "$dest/"
-          cp "$OBJ"/samu_*.o "$dest/" ) 9>"build/.bootstrap.lock"
-    else
+    local _copy_snap='
         cp "$OUT/libtruss.a" "$dest/"
-        cp "$OUT"/bmi/*.pcm "$dest/"
+        if cxx_is_clang; then
+            cp "$OUT"/bmi/*.pcm "$dest/"
+        else
+            cp "$OUT"/bmi/*.gcm "$OUT/bmi/module.map" "$dest/"
+        fi
         cp "$OBJ"/samu_*.o "$dest/"
+    '
+    if command -v flock >/dev/null 2>&1; then
+        ( flock 9; eval "$_copy_snap" ) 9>"build/.bootstrap.lock"
+    else
+        eval "$_copy_snap"
     fi
 }
 
@@ -154,7 +235,15 @@ snapshot_bootstrap() {
 # built from: editing truss.cpp (or snowballing through ./truss's self-rebuild)
 # then costs one translation unit, not the whole bootstrap.
 bootstrap_stale() {
-    [ -f "$OUT/libtruss.a" ] && [ -f "$BMI/truss.pcm" ] && [ -f "$BMI/truss_api.pcm" ] || return 0
+    [ -f "$OUT/libtruss.a" ] && [ -f "$OUT/.toolchain" ] || return 0
+    local want
+    want=$(printf '%s|%s' "$CXX" "${STDLIB_FLAGS[*]}")
+    [ "$(cat "$OUT/.toolchain")" = "$want" ] || return 0
+    if cxx_is_clang; then
+        [ -f "$BMI/truss.pcm" ] && [ -f "$BMI/truss_api.pcm" ] || return 0
+    else
+        [ -f "$BMI/truss.gcm" ] && [ -f "$BMI/truss_api.gcm" ] && [ -f "$BMI/module.map" ] || return 0
+    fi
     [ -n "$(find src vendor/samurai src/samu -type f \
         \( -name '*.cpp' -o -name '*.cppm' -o -name '*.c' -o -name '*.h' \) \
         -newer "$OUT/libtruss.a" -print -quit)" ]
@@ -171,10 +260,12 @@ cmd_build() {
     local depfile="$INVOCATION_DIR/build/truss.d"
     job "$CXX" -std=c++26 "${STDLIB_FLAGS[@]}" "${flags[@]}" -MMD -MF "$depfile" \
         "$PWD/truss.cpp" "$OUT/libtruss.a" -o "$INVOCATION_DIR/truss"
-    # second depfile rule (same as the init template): the truss artifacts the
-    # executable was built against, so a rebuilt lib/BMI also invalidates ./truss
+    # second depfile rule: the truss artifacts the executable was built against,
+    # so a rebuilt lib/BMI also invalidates ./truss
+    local bmi_ext="pcm"
+    cxx_is_clang || bmi_ext="gcm"
     printf 'truss: %s %s %s\n' \
-        "$PWD/$BMI/truss.pcm" "$PWD/$BMI/truss_api.pcm" "$PWD/$OUT/libtruss.a" >> "$depfile"
+        "$PWD/$BMI/truss.$bmi_ext" "$PWD/$BMI/truss_api.$bmi_ext" "$PWD/$OUT/libtruss.a" >> "$depfile"
     echo "setup: built $INVOCATION_DIR/truss — run './truss debug' to build truss with truss"
 }
 
@@ -194,32 +285,48 @@ cmd_unit() {
     # BMIs are regenerated WITH sanitizers: inline libc++ bodies baked into a
     # non-ASan BMI have no-op container annotations; mixing them with
     # ASan-instantiated ones poisons buffers that never get unpoisoned
-    job "$CXX" -c src/api.cppm   "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all \
-        -fmodule-output="$UBMI/truss_api.pcm" -o "$TOBJ/iface_api.o"
-    job "$CXX" -c src/impl.cppm  "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all \
-        -fmodule-file="truss:api=$UBMI/truss_api.pcm" \
-        -fmodule-output="$UBMI/truss_impl.pcm" -o "$TOBJ/iface_impl.o"
-    job "$CXX" -c src/truss.cppm "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all \
-        -fmodule-file="truss:api=$UBMI/truss_api.pcm" \
-        -fmodule-file="truss:impl=$UBMI/truss_impl.pcm" \
-        -fmodule-output="$UBMI/truss.pcm" -o "$TOBJ/iface_truss.o"
-    # truss implementation units recompiled with sanitizers against the ASan BMIs
-    for src in src/core/*.cpp; do
-        job "$CXX" -c "$src" "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all -Ivendor/samurai -Ivendor \
-            -fmodule-file="truss=$UBMI/truss.pcm" \
+    if cxx_is_clang; then
+        job "$CXX" -c src/api.cppm   "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all \
+            -fmodule-output="$UBMI/truss_api.pcm" -o "$TOBJ/iface_api.o"
+        job "$CXX" -c src/impl.cppm  "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all \
+            -fmodule-file="truss:api=$UBMI/truss_api.pcm" \
+            -fmodule-output="$UBMI/truss_impl.pcm" -o "$TOBJ/iface_impl.o"
+        job "$CXX" -c src/truss.cppm "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all \
             -fmodule-file="truss:api=$UBMI/truss_api.pcm" \
             -fmodule-file="truss:impl=$UBMI/truss_impl.pcm" \
-            -o "$TOBJ/$(basename "${src%.cpp}").o"
-    done
-    # test units (module truss; implementation units + doctest main TU)
-    for src in tests/unit/*.cpp; do
-        job "$CXX" -c "$src" "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all \
-            -Itests -Ivendor/samurai -Ivendor \
-            -fmodule-file="truss=$UBMI/truss.pcm" \
-            -fmodule-file="truss:api=$UBMI/truss_api.pcm" \
-            -fmodule-file="truss:impl=$UBMI/truss_impl.pcm" \
-            -o "$TOBJ/test_$(basename "${src%.cpp}").o"
-    done
+            -fmodule-output="$UBMI/truss.pcm" -o "$TOBJ/iface_truss.o"
+        # truss implementation units recompiled with sanitizers against the ASan BMIs
+        for src in src/core/*.cpp; do
+            job "$CXX" -c "$src" "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all -Ivendor/samurai -Ivendor \
+                -fmodule-file="truss=$UBMI/truss.pcm" \
+                -fmodule-file="truss:api=$UBMI/truss_api.pcm" \
+                -fmodule-file="truss:impl=$UBMI/truss_impl.pcm" \
+                -o "$TOBJ/$(basename "${src%.cpp}").o"
+        done
+        # test units (module truss; implementation units + doctest main TU)
+        for src in tests/unit/*.cpp; do
+            job "$CXX" -c "$src" "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all \
+                -Itests -Ivendor/samurai -Ivendor \
+                -fmodule-file="truss=$UBMI/truss.pcm" \
+                -fmodule-file="truss:api=$UBMI/truss_api.pcm" \
+                -fmodule-file="truss:impl=$UBMI/truss_impl.pcm" \
+                -o "$TOBJ/test_$(basename "${src%.cpp}").o"
+        done
+    else
+        write_gcc_module_map "$UBMI"
+        local gmod=(-fmodules -fmodule-mapper="$PWD/$UBMI/module.map")
+        job "$CXX" -c -x c++ src/api.cppm   "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all "${gmod[@]}" -o "$TOBJ/iface_api.o"
+        job "$CXX" -c -x c++ src/impl.cppm  "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all "${gmod[@]}" -o "$TOBJ/iface_impl.o"
+        job "$CXX" -c -x c++ src/truss.cppm "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all "${gmod[@]}" -o "$TOBJ/iface_truss.o"
+        for src in src/core/*.cpp; do
+            job "$CXX" -c "$src" "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all "${gmod[@]}" \
+                -Ivendor/samurai -isystem vendor -o "$TOBJ/$(basename "${src%.cpp}").o"
+        done
+        for src in tests/unit/*.cpp; do
+            job "$CXX" -c "$src" "${CXXFLAGS[@]}" "${SAN[@]}" -fno-sanitize-recover=all "${gmod[@]}" \
+                -Itests -Ivendor/samurai -isystem vendor -o "$TOBJ/test_$(basename "${src%.cpp}").o"
+        done
+    fi
     # link: sanitized interface units + sanitized core + samu + tests
     job "$CXX" "${CXXFLAGS[@]}" "$TOBJ"/*.o \
         -fsanitize=address,undefined -o "$TBIN"
@@ -261,12 +368,16 @@ cmd_examples() {
 
 # --- installed-tool flow: stage a prefix (-O3), build against it --------------
 build_amalgam_header() {
-    mkdir -p "$OUT"
-    job "$CXX" -std=c++26 tools/amalgamate.cpp -o "$OUT/amalgamate"
-    "./$OUT/amalgamate"
+    need_cxx
+    local tool_dir="${1:-$OUT}"
+    mkdir -p "$tool_dir"
+    job "$CXX" -std=c++26 "${INSTALL_STDLIB_FLAGS[@]}" tools/amalgamate.cpp -o "$tool_dir/amalgamate"
+    "./$tool_dir/amalgamate"
 }
 
 cmd_install() {
+    need_cxx
+    command -v ar >/dev/null 2>&1 || { echo "setup: 'ar' not found" >&2; exit 1; }
     # The installed-tool default is the standard user prefix (~/.local), so
     # `truss` lands on PATH (~/.local/bin) instead of inside a checkout.
     local prefix="${1:-$HOME/.local}"
@@ -276,24 +387,25 @@ cmd_install() {
     fi
     local STAGE="build/install-stage.$$"
     trap "rm -rf '$STAGE'" RETURN
-    _build_truss_lib_into "$STAGE" release
-    build_amalgam_header
-    local lib_dest="$prefix/lib/truss"
+    rm -rf "$STAGE"
+    mkdir -p "$STAGE"
+
+    build_amalgam_header "$STAGE"
+
     local bin_dest="$prefix/bin"
     local share_dest="$prefix/share/truss"
-    mkdir -p "$lib_dest" "$bin_dest" "$share_dest"
-    cp "$STAGE/libtruss.a" "$lib_dest/libtruss.a"
-    cp "$STAGE/bmi/truss.pcm" "$lib_dest/truss.pcm"
-    cp "$STAGE/bmi/truss_api.pcm" "$lib_dest/truss_api.pcm"
+    mkdir -p "$bin_dest" "$share_dest"
     cp "build/dist/truss_all.hpp" "$share_dest/truss_all.hpp"
 
-    # Build the truss CLI with -O3 (truss.cpp carries `truss init` and project bootstrap)
-    job "$CXX" -std=c++26 "${STDLIB_FLAGS[@]}" -O3 -DNDEBUG \
-        -fmodule-file=truss="$STAGE/bmi/truss.pcm" \
-        -fmodule-file=truss:api="$STAGE/bmi/truss_api.pcm" \
+    # Build the -O3 truss CLI from the amalgamated header + truss.cpp:
+    # compiler- and stdlib-agnostic (works with g++ and clang++ on any stdlib).
+    job "$CXX" -std=c++26 "${INSTALL_STDLIB_FLAGS[@]}" -O3 -DNDEBUG \
+        -x c++ -c "build/dist/truss_all.hpp" -o "$STAGE/truss_all.o"
+    ar rcs "$STAGE/libtruss.a" "$STAGE/truss_all.o"
+    job "$CXX" -std=c++26 "${INSTALL_STDLIB_FLAGS[@]}" -O3 -DNDEBUG \
+        -DTRUSS_USE_AMALGAM -DTRUSS_USE_PREBUILT_LIB -Ibuild/dist \
         truss.cpp "$STAGE/libtruss.a" -o "$bin_dest/truss"
 
-    echo "setup: staged -O3 libtruss.a + BMIs into $lib_dest"
     echo "setup: staged truss_all.hpp into $share_dest"
     echo "setup: installed -O3 truss binary to $bin_dest/truss"
     case ":$PATH:" in
@@ -305,17 +417,12 @@ cmd_install() {
 cmd_installed() {
     local prefix="$OUT/prefix"
     cmd_install "$prefix"
-    job "$CXX" -std=c++26 "${STDLIB_FLAGS[@]}" \
-        -fmodule-file=truss="$prefix/lib/truss/truss.pcm" \
-        -fmodule-file=truss:api="$prefix/lib/truss/truss_api.pcm" \
-        examples/installed/truss.cpp "$prefix/lib/truss/libtruss.a" \
-        -o examples/installed/truss
-    ( cd examples/installed && ./truss test )
+    local cli="$PWD/$prefix/bin/truss"
+    ( cd examples/installed && "$cli" test )
 
     # `truss init` from the installed CLI: scaffold (no bootstrap.sh), day-zero
     # compile_commands.json for all targets, build + run its tests via `truss`
     local scratch="$OUT/init-check"
-    local cli="$PWD/$prefix/bin/truss"
     rm -rf "$scratch"; mkdir -p "$scratch"
     ( cd "$scratch" && "$cli" init demo-app )
     [ ! -e "$scratch/demo-app/bootstrap.sh" ] \
@@ -359,7 +466,7 @@ cmd_installed() {
     ( cd "$scratch" && "$cli" init --vendor vendored-app )
     [ -f "$scratch/vendored-app/truss_all.hpp" ] \
         || { echo "setup: truss init --vendor did not copy truss_all.hpp" >&2; return 1; }
-    ( cd "$scratch/vendored-app" && "$CXX" -std=c++26 truss.cpp -o truss && ./truss test )
+    ( cd "$scratch/vendored-app" && "$CXX" -std=c++26 "${INSTALL_STDLIB_FLAGS[@]}" truss.cpp -o truss && ./truss test )
 }
 
 # --- dist: portable truss binary via the self-host graph ------------------------
@@ -379,15 +486,20 @@ cmd_dist() {
 
 # --- amalgamation: single-header drop-in --------------------------------------
 cmd_amalgam() {
-    need_tools
+    need_cxx
     build_amalgam_header
-    job "$CXX" -std=c++26 -Wall -Wextra -Ibuild/dist examples/amalgam/truss.cpp -o examples/amalgam/truss
+    job "$CXX" -std=c++26 "${INSTALL_STDLIB_FLAGS[@]}" -Wall -Wextra -Ibuild/dist \
+        examples/amalgam/truss.cpp -o examples/amalgam/truss
     ( cd examples/amalgam && ./truss test )
-    # Verify compiler-agnosticism with g++ when available
-    if command -v g++ >/dev/null 2>&1; then
-        job g++ -std=c++26 -Wall -Wextra -Ibuild/dist examples/amalgam/truss.cpp -o examples/amalgam/truss-gcc
-        ( cd examples/amalgam && ./truss-gcc test )
-        rm -f examples/amalgam/truss-gcc
+    # Verify compiler-agnosticism with the opposite compiler family when available
+    if cxx_is_clang && command -v g++ >/dev/null 2>&1; then
+        job g++ -std=c++26 -Wall -Wextra -Ibuild/dist examples/amalgam/truss.cpp -o examples/amalgam/truss-alt
+        ( cd examples/amalgam && ./truss-alt test )
+        rm -f examples/amalgam/truss-alt
+    elif ! cxx_is_clang && command -v clang++ >/dev/null 2>&1; then
+        job clang++ -std=c++26 -Wall -Wextra -Ibuild/dist examples/amalgam/truss.cpp -o examples/amalgam/truss-alt
+        ( cd examples/amalgam && ./truss-alt test )
+        rm -f examples/amalgam/truss-alt
     fi
 }
 

@@ -118,9 +118,9 @@ Pick whichever of the two supported install paths fits your project (both are
 exercised by `./setup.sh test`):
 
 **1. Installed CLI (recommended).** `./setup.sh install` installs an `-O3`
-`truss` binary, `share/truss/truss_all.hpp`, and `lib/truss/` into `~/.local`
-(or a custom prefix such as `/usr/local`). Scaffold and run directly — no
-`bootstrap.sh` required:
+`truss` binary and `share/truss/truss_all.hpp` into `~/.local` (or a custom
+prefix such as `/usr/local`), using any C++26 compiler (`g++` or `clang++`) and
+any standard library. Scaffold and run directly — no `bootstrap.sh` required:
 
 ```sh
 ./setup.sh install               # installs into ~/.local (add ~/.local/bin to PATH)
@@ -129,7 +129,7 @@ cd my-app && truss test          # compiles truss.cpp -> build/truss on demand, 
 ```
 
 `truss` automatically compiles `truss.cpp` with your host compiler (`CXX`,
-defaulting to `c++`/`clang++`/`g++`, and native stdlib unless `TRUSS_STDLIB` is
+defaulting to `g++`/`c++`/`clang++`, and native stdlib unless `TRUSS_STDLIB` is
 set), caches an `-O3` `libtruss.a` per toolchain under `~/.cache/truss/lib/`,
 and generates a day-zero `compile_commands.json` covering all targets.
 
@@ -1089,7 +1089,7 @@ is all you need. truss itself is built with exceptions disabled.
 ## Building truss itself
 
 truss builds itself (`truss.cpp` at the repo root is its own build script).
-`setup.sh` is the single entry point — plain `clang++`, no build system:
+`setup.sh` is the single entry point — plain `g++` (default) or `clang++`, no build system:
 
 ```sh
 ./setup.sh build               # bootstrap libtruss.a + BMI (reused when fresh), compile ./truss
@@ -1108,15 +1108,16 @@ self-host `truss-dist` target in release mode (`truss init` built in,
 `.static_deps().static_stdlib(StaticStdlib::Gcc)`), whose only runtime
 dependency is glibc.
 
-`./setup.sh install [prefix]` stages `libtruss.a`, the module BMIs, and the `truss`
-binary into `prefix` (default `~/.local`, the standard user prefix, so the
-binary lands in `~/.local/bin`; a relative prefix is resolved against the
-invocation directory). It prints a reminder when that `bin` directory is not on
-`PATH`. An installed truss automatically discovers its module files from the
+`./setup.sh install [prefix]` builds and installs the `-O3` `truss` CLI and
+`share/truss/truss_all.hpp` into `prefix` (default `~/.local`, so the binary
+lands in `~/.local/bin`; a relative prefix is resolved against the invocation
+directory) using any C++26 compiler (`g++` or `clang++`) and any standard
+library. It prints a reminder when that `bin` directory is not on `PATH`. An
+installed `truss` automatically discovers `share/truss/truss_all.hpp` from its
 installation location.
 
 The discovery can be overridden with the `TRUSS_INSTALL_PREFIX` environment variable,
-which should point to the installation prefix (not the lib/truss subdirectory).
+which should point to the installation prefix (not the `share/truss` subdirectory).
 
 ### Examples
 
